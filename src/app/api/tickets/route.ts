@@ -21,7 +21,7 @@ import {
   setTicketEquipmentTasks,
   type TicketEquipmentTask,
 } from "@/lib/ticketEquipments";
-import type { EquipmentStatus, TicketPriority, TicketSource, TicketStatus } from "@prisma/client";
+import type { EquipmentStatus, Prisma, TicketPriority, TicketSource, TicketStatus, TicketType } from "@prisma/client";
 
 const createSchema = z.object({
   customerId: z.string().min(1, "Vui lòng chọn khách hàng"),
@@ -55,13 +55,16 @@ export const GET = withErrors(async (req: Request) => {
   if (!session) throw new HttpError(401, "Chưa đăng nhập");
 
   const sp = new URL(req.url).searchParams;
-  const status = sp.get("status") as TicketStatus | null;
+  const statusParam = sp.get("status")?.trim() || null;
   const priority = sp.get("priority") as TicketPriority | null;
   const type = sp.get("type")?.trim() || null;
   const assigneeId = sp.get("assigneeId");
   const customerId = sp.get("customerId");
   const equipmentId = sp.get("equipmentId");
   const q = sp.get("q")?.trim();
+  const paginated = sp.get("paginated") === "1" || sp.get("paginated") === "true";
+  const page = Math.max(1, parseInt(sp.get("page") || "1", 10) || 1);
+  const pageSize = Math.min(100, Math.max(1, parseInt(sp.get("pageSize") || "30", 10) || 30));
 
   // Kỹ thuật viên (FIELD_TECH) chỉ được xem các phiếu do mình được phân công trừ khi có quyền điều phối
   const canDispatch =
@@ -70,48 +73,239 @@ export const GET = withErrors(async (req: Request) => {
   const isFieldTech = session.role === "FIELD_TECH" && !canDispatch;
   const effectiveAssigneeId = isFieldTech ? session.userId : assigneeId;
 
-  const [customTypeMap, equipMap, tasksMap] = await Promise.all([
+  const [customTypeMap, equipMap, tasksMap, canViewPhone] = await Promise.all([
     getTicketCustomTypesMap(),
     getTicketEquipmentsMap(),
     getTicketEquipmentTasksMap(),
+    checkUserPermission(session.userId, session.role, "customer:view-phone"),
   ]);
 
   const mappedTicketIdsForEquip = equipmentId
     ? findMappedTicketIdsForEquipment(equipmentId, equipMap)
     : [];
 
+  // Xây dựng điều kiện status (hỗ trợ cả các nhóm lọc cho trang Tickets và Mobile Tech)
+  const andConditions: Prisma.TicketWhereInput[] = [];
+  if (statusParam) {
+    if (statusParam === "IN_PROGRESS_GROUP") {
+      andConditions.push({ status: { in: ["IN_PROGRESS", "ASSIGNED"] } });
+    } else if (statusParam === "TECH_IN_PROGRESS") {
+      andConditions.push({ status: { in: ["IN_PROGRESS", "WAITING_PARTS"] } });
+    } else if (statusParam === "ACTIVE_ALL") {
+      andConditions.push({ status: { notIn: ["COMPLETED", "CANCELLED"] } });
+    } else if (statusParam === "URGENT_ACTIVE") {
+      andConditions.push({
+        status: { notIn: ["COMPLETED", "CANCELLED"] },
+        priority: { in: ["URGENT", "HIGH"] },
+      });
+    } else if (statusParam !== "ALL") {
+      andConditions.push({ status: statusParam as TicketStatus });
+    }
+  }
+
+  // Xây dựng điều kiện lọc theo loại công việc (kể cả loại tùy chỉnh và loại riêng của từng máy)
+  if (type) {
+    const matchedIds = new Set<string>();
+    const overriddenIds: string[] = [];
+    for (const [tid, customCode] of Object.entries(customTypeMap)) {
+      if (customCode === type) {
+        matchedIds.add(tid);
+      } else {
+        overriddenIds.push(tid);
+      }
+    }
+    for (const [tid, perEquipTasks] of Object.entries(tasksMap)) {
+      if (perEquipTasks && Object.values(perEquipTasks).some((item) => item.workType === type)) {
+        matchedIds.add(tid);
+      }
+    }
+    const matchedIdArr = Array.from(matchedIds);
+    if (isSystemTicketType(type)) {
+      const orType: Prisma.TicketWhereInput[] = [
+        {
+          type: type as TicketType,
+          ...(overriddenIds.length > 0 ? { id: { notIn: overriddenIds } } : {}),
+        },
+      ];
+      if (matchedIdArr.length > 0) {
+        orType.push({ id: { in: matchedIdArr } });
+      }
+      andConditions.push({ OR: orType });
+    } else {
+      if (matchedIdArr.length > 0) {
+        andConditions.push({ id: { in: matchedIdArr } });
+      } else {
+        andConditions.push({ id: "__NO_MATCH__" });
+      }
+    }
+  }
+
+  const scopeWhere: Prisma.TicketWhereInput = {
+    ...(effectiveAssigneeId === "UNASSIGNED"
+      ? { assigneeId: null }
+      : effectiveAssigneeId
+      ? { assigneeId: effectiveAssigneeId }
+      : {}),
+    ...(customerId ? { customerId } : {}),
+  };
+
+  const where: Prisma.TicketWhereInput = {
+    ...scopeWhere,
+    ...(priority ? { priority } : {}),
+    ...(equipmentId
+      ? {
+          OR: [
+            { equipmentId },
+            ...(mappedTicketIdsForEquip.length > 0
+              ? [{ id: { in: mappedTicketIdsForEquip } }]
+              : []),
+          ],
+        }
+      : {}),
+    ...(q
+      ? {
+          OR: [
+            { code: { contains: q, mode: "insensitive" } },
+            { description: { contains: q, mode: "insensitive" } },
+            { customer: { name: { contains: q, mode: "insensitive" } } },
+            { equipment: { serialNumber: { contains: q, mode: "insensitive" } } },
+            { equipment: { model: { contains: q, mode: "insensitive" } } },
+          ],
+        }
+      : {}),
+    ...(andConditions.length > 0 ? { AND: andConditions } : {}),
+  };
+
+  const sanitizeSignature = (sig?: string | null) => {
+    if (!sig) return null;
+    if (sig.includes("[DEMO_SIGNATURE]") || sig.includes("...")) return null;
+    return sig;
+  };
+
+  if (paginated) {
+    // Chế độ phân trang / cuộn tải dần: chỉ select trường cần thiết (bỏ customerSignature base64 & attachments nặng)
+    const [total, tickets, statusGroups, urgentCount] = await Promise.all([
+      prisma.ticket.count({ where }),
+      prisma.ticket.findMany({
+        where,
+        select: {
+          id: true,
+          code: true,
+          customerId: true,
+          equipmentId: true,
+          assigneeId: true,
+          creatorId: true,
+          type: true,
+          status: true,
+          priority: true,
+          source: true,
+          description: true,
+          diagnosis: true,
+          checkInAt: true,
+          checkInLat: true,
+          checkInLng: true,
+          counterAtClose: true,
+          slaDueAt: true,
+          createdAt: true,
+          resolvedAt: true,
+          customer: {
+            select: {
+              id: true,
+              name: true,
+              phone: true,
+              address: true,
+              latitude: true,
+              longitude: true,
+            },
+          },
+          equipment: {
+            select: {
+              id: true,
+              serialNumber: true,
+              model: true,
+              brand: true,
+              status: true,
+              currentCounter: true,
+              locationNote: true,
+              branch: {
+                select: {
+                  id: true,
+                  name: true,
+                  latitude: true,
+                  longitude: true,
+                },
+              },
+              building: { select: { id: true, name: true, branch: { select: { name: true } } } },
+              department: {
+                include: {
+                  building: {
+                    include: { branch: true },
+                  },
+                },
+              },
+            },
+          },
+          assignee: { select: { id: true, name: true, phone: true, region: true, skills: true } },
+          creator: { select: { id: true, name: true } },
+          _count: { select: { stockIssues: true, logs: true, partsUsed: true, attachments: true } },
+        },
+        orderBy: [{ createdAt: "desc" }],
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+      prisma.ticket.groupBy({
+        by: ["status"],
+        where: scopeWhere,
+        _count: { _all: true },
+      }),
+      prisma.ticket.count({
+        where: {
+          ...scopeWhere,
+          status: { notIn: ["COMPLETED", "CANCELLED"] },
+          priority: { in: ["URGENT", "HIGH"] },
+        },
+      }),
+    ]);
+
+    const countByStatus = new Map(statusGroups.map((g) => [g.status, g._count._all]));
+    const statsTotal = statusGroups.reduce((acc, g) => acc + g._count._all, 0);
+    const statsPending = countByStatus.get("PENDING") || 0;
+    const statsAssigned = countByStatus.get("ASSIGNED") || 0;
+    const statsInProgressOnly = countByStatus.get("IN_PROGRESS") || 0;
+    const statsWaitingParts = countByStatus.get("WAITING_PARTS") || 0;
+    const statsCompleted = countByStatus.get("COMPLETED") || 0;
+    const statsCancelled = countByStatus.get("CANCELLED") || 0;
+
+    const baseItems = tickets.map((t) => ({
+      ...t,
+      type: customTypeMap[t.id] || t.type,
+      customerSignature: null,
+      customer: t.customer ? maskCustomerPhones(t.customer, canViewPhone) : t.customer,
+    }));
+
+    const enrichedItems = await enrichTicketsWithEquipmentList(baseItems, equipMap, tasksMap);
+
+    return NextResponse.json({
+      items: enrichedItems,
+      total,
+      page,
+      pageSize,
+      hasMore: page * pageSize < total,
+      stats: {
+        total: statsTotal,
+        pending: statsPending,
+        inProgress: statsAssigned + statsInProgressOnly,
+        techInProgress: statsInProgressOnly + statsWaitingParts,
+        waitingParts: statsWaitingParts,
+        completed: statsCompleted,
+        active: statsTotal - statsCompleted - statsCancelled,
+        urgent: urgentCount,
+      },
+    });
+  }
+
   const tickets = await prisma.ticket.findMany({
-    where: {
-      ...(status ? { status } : {}),
-      ...(priority ? { priority } : {}),
-      ...(effectiveAssigneeId === "UNASSIGNED"
-        ? { assigneeId: null }
-        : effectiveAssigneeId
-        ? { assigneeId: effectiveAssigneeId }
-        : {}),
-      ...(customerId ? { customerId } : {}),
-      ...(equipmentId
-        ? {
-            OR: [
-              { equipmentId },
-              ...(mappedTicketIdsForEquip.length > 0
-                ? [{ id: { in: mappedTicketIdsForEquip } }]
-                : []),
-            ],
-          }
-        : {}),
-      ...(q
-        ? {
-            OR: [
-              { code: { contains: q, mode: "insensitive" } },
-              { description: { contains: q, mode: "insensitive" } },
-              { customer: { name: { contains: q, mode: "insensitive" } } },
-              { equipment: { serialNumber: { contains: q, mode: "insensitive" } } },
-              { equipment: { model: { contains: q, mode: "insensitive" } } },
-            ],
-          }
-        : {}),
-    },
+    where,
     include: {
       customer: {
         select: {
@@ -161,29 +355,12 @@ export const GET = withErrors(async (req: Request) => {
     orderBy: [{ createdAt: "desc" }],
   });
 
-  const canViewPhone = await checkUserPermission(session.userId, session.role, "customer:view-phone");
-  const sanitizeSignature = (sig?: string | null) => {
-    if (!sig) return null;
-    if (sig.includes("[DEMO_SIGNATURE]") || sig.includes("...")) return null;
-    return sig;
-  };
-
-  const baseItems = tickets
-    .map((t) => ({
-      ...t,
-      type: customTypeMap[t.id] || t.type,
-      customerSignature: sanitizeSignature(t.customerSignature),
-      customer: t.customer ? maskCustomerPhones(t.customer, canViewPhone) : t.customer,
-    }))
-    .filter((t) => {
-      if (!type) return true;
-      if (t.type === type) return true;
-      const perEquipTasks = tasksMap[t.id];
-      if (perEquipTasks && Object.values(perEquipTasks).some((item) => item.workType === type)) {
-        return true;
-      }
-      return false;
-    });
+  const baseItems = tickets.map((t) => ({
+    ...t,
+    type: customTypeMap[t.id] || t.type,
+    customerSignature: sanitizeSignature(t.customerSignature),
+    customer: t.customer ? maskCustomerPhones(t.customer, canViewPhone) : t.customer,
+  }));
 
   const enrichedItems = await enrichTicketsWithEquipmentList(baseItems, equipMap, tasksMap);
 

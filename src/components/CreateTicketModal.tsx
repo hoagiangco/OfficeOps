@@ -3,6 +3,7 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { toast } from "react-toastify";
 import { ModalShell } from "@/components/ModalShell";
+import { InfiniteScrollSentinel } from "@/components/InfiniteScrollSentinel";
 import { CreateEquipmentModal, type CreatedEquipmentResult } from "@/components/CreateEquipmentModal";
 import { formatLocationPath } from "@/lib/location";
 import {
@@ -158,10 +159,58 @@ export function CreateTicketModal({
   } | null>(null);
   const [loadingInitial, setLoadingInitial] = useState(false);
 
-  // Khách hàng đang chọn & tìm kiếm
+  // Khách hàng đang chọn & tìm kiếm (Cuộn tải dần 30 khách/lượt từ server)
   const [selectedCustomer, setSelectedCustomer] = useState<CustomerItem | null>(null);
   const [customerSearchQuery, setCustomerSearchQuery] = useState("");
   const [isCustomerDropdownOpen, setIsCustomerDropdownOpen] = useState(false);
+  const [customerPage, setCustomerPage] = useState(1);
+  const [customerTotal, setCustomerTotal] = useState(0);
+  const [customerHasMore, setCustomerHasMore] = useState(false);
+  const [loadingCustomers, setLoadingCustomers] = useState(false);
+  const customerListScrollRef = useRef<HTMLDivElement>(null);
+  const customerFetchSeqRef = useRef(0);
+
+  const fetchCustomersPage = useCallback(async (query: string, targetPage: number, append: boolean) => {
+    const seq = ++customerFetchSeqRef.current;
+    setLoadingCustomers(true);
+    try {
+      const sp = new URLSearchParams();
+      sp.set("page", String(targetPage));
+      sp.set("pageSize", "30");
+      if (query.trim()) sp.set("q", query.trim());
+      const res = await fetch(`/api/customers?${sp.toString()}`);
+      if (seq !== customerFetchSeqRef.current) return;
+      if (res.ok) {
+        const data = await res.json();
+        const items: CustomerItem[] = Array.isArray(data) ? data : data.items || [];
+        const total = typeof data.total === "number" ? data.total : items.length;
+        if (append) {
+          setCustomers((prev) => {
+            const merged = new Map<string, CustomerItem>();
+            for (const c of prev) merged.set(c.id, c);
+            for (const c of items) merged.set(c.id, c);
+            return Array.from(merged.values());
+          });
+        } else {
+          setCustomers(items);
+        }
+        setCustomerPage(targetPage);
+        setCustomerTotal(total);
+        setCustomerHasMore(targetPage * 30 < total);
+      }
+    } catch {
+      // ignore
+    } finally {
+      if (seq === customerFetchSeqRef.current) {
+        setLoadingCustomers(false);
+      }
+    }
+  }, []);
+
+  const handleLoadMoreCustomers = useCallback(() => {
+    if (loadingCustomers || !customerHasMore) return;
+    fetchCustomersPage(customerSearchQuery, customerPage + 1, true);
+  }, [loadingCustomers, customerHasMore, fetchCustomersPage, customerSearchQuery, customerPage]);
 
   // Thiết bị của khách hàng & Loại phiếu (Hỗ trợ chọn nhiều máy trên 1 phiếu máy)
   const [ticketCategory, setTicketCategory] = useState<"GENERAL" | "EQUIPMENT">("GENERAL");
@@ -400,7 +449,7 @@ export function CreateTicketModal({
 
     Promise.all([
       fetch("/api/auth/me").then((r) => (r.ok ? r.json() : null)),
-      fetch("/api/customers?pageSize=1000").then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/customers?page=1&pageSize=30").then((r) => (r.ok ? r.json() : null)),
       fetch("/api/dispatch/technicians").then((r) => (r.ok ? r.json() : null)),
       fetch("/api/tickets/work-types").then((r) => (r.ok ? r.json() : null)),
     ])
@@ -418,7 +467,11 @@ export function CreateTicketModal({
             ? custData
             : custData.items || []
           : [];
+        const totalCust = typeof custData?.total === "number" ? custData.total : custList.length;
         setCustomers(custList);
+        setCustomerPage(1);
+        setCustomerTotal(totalCust);
+        setCustomerHasMore(30 < totalCust);
 
         const techList: TechItem[] = techData
           ? Array.isArray(techData)
@@ -431,11 +484,25 @@ export function CreateTicketModal({
           const found = custList.find((c) => c.id === editingTicket.customerId);
           if (found) {
             setSelectedCustomer(found);
+          } else if (!editingTicket.customer) {
+            fetch(`/api/customers/${editingTicket.customerId}`)
+              .then((r) => (r.ok ? r.json() : null))
+              .then((c) => {
+                if (isMounted && c && c.id) setSelectedCustomer(c);
+              })
+              .catch(() => {});
           }
         } else if (initialCustomerId) {
           const found = custList.find((c) => c.id === initialCustomerId);
           if (found) {
             handleSelectCustomer(found);
+          } else {
+            fetch(`/api/customers/${initialCustomerId}`)
+              .then((r) => (r.ok ? r.json() : null))
+              .then((c) => {
+                if (isMounted && c && c.id) handleSelectCustomer(c);
+              })
+              .catch(() => {});
           }
         }
       })
@@ -523,28 +590,16 @@ export function CreateTicketModal({
     }
   };
 
-  // 6. Lọc khách hàng theo từ khóa tìm kiếm (Tên, Mã KH, SĐT, Địa chỉ)
-  const filteredCustomers = useMemo(() => {
-    const q = normalizeText(customerSearchQuery);
-    if (!q) return customers.slice(0, 30); // Hiển thị 30 KH đầu tiên khi chưa gõ
+  // 6. Tìm kiếm khách hàng phía server có Debounce (250ms) để không cần kéo 1.000 khách hàng về client
+  useEffect(() => {
+    if (!open || selectedCustomer) return;
+    const timer = setTimeout(() => {
+      fetchCustomersPage(customerSearchQuery, 1, false);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [open, selectedCustomer, customerSearchQuery, fetchCustomersPage]);
 
-    return customers
-      .filter((c) => {
-        const nameNorm = normalizeText(c.name);
-        const codeNorm = normalizeText(c.code || "");
-        const phoneNorm = normalizeText(c.phone || "");
-        const addrNorm = normalizeText(c.address || "");
-        const groupNorm = normalizeText(c.group || "");
-        return (
-          nameNorm.includes(q) ||
-          codeNorm.includes(q) ||
-          phoneNorm.includes(q) ||
-          addrNorm.includes(q) ||
-          groupNorm.includes(q)
-        );
-      })
-      .slice(0, 50); // Tối đa 50 kết quả để giao diện mượt
-  }, [customers, customerSearchQuery]);
+  const filteredCustomers = customers;
 
   // 7. Lọc danh sách máy của khách hàng (khi khách có nhiều máy)
   const filteredMachines = useMemo(() => {
@@ -914,10 +969,11 @@ export function CreateTicketModal({
                 {/* Danh sách thả xuống khách hàng */}
                 {isCustomerDropdownOpen && (
                   <div
+                    ref={customerListScrollRef}
                     className="position-absolute start-0 end-0 bg-white border rounded-3 shadow-lg z-3 mt-1 overflow-auto"
                     style={{ maxHeight: "290px", zIndex: 1050 }}
                   >
-                    {loadingInitial ? (
+                    {(loadingInitial || (loadingCustomers && filteredCustomers.length === 0)) ? (
                       <div className="py-4 text-center text-muted">
                         <span className="spinner-border spinner-border-sm me-2 text-primary" role="status"></span>
                         Đang tải danh sách khách hàng...
@@ -987,6 +1043,16 @@ export function CreateTicketModal({
                             </div>
                           </button>
                         ))}
+                        <InfiniteScrollSentinel
+                          hasMore={customerHasMore}
+                          loading={loadingCustomers}
+                          onLoadMore={handleLoadMoreCustomers}
+                          loadedCount={filteredCustomers.length}
+                          totalCount={customerTotal}
+                          itemLabel="khách hàng"
+                          scrollContainerRef={customerListScrollRef}
+                          compact
+                        />
                       </div>
                     )}
                   </div>

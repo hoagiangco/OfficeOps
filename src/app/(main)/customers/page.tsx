@@ -873,17 +873,10 @@ export default function CustomersPage() {
     setAssignBrandFilter("");
     setAssignTypeFilter("");
 
-    const initialLocation =
-      customer.branches &&
-      customer.branches.length === 1 &&
-      (!customer.branches[0].buildings || customer.branches[0].buildings.length === 0)
-        ? `branch:${customer.branches[0].id}`
-        : "";
-
     setAssignForm({
       equipmentId: "",
       relationType: "Cho thuê",
-      locationTarget: initialLocation,
+      locationTarget: "",
       contractId: "",
       locationNote: "",
       initialCounter: 0,
@@ -901,17 +894,6 @@ export default function CustomersPage() {
         const cData = await cRes.json();
         setDetailCustomer(cData);
         setQuickCreateCustomer(cData);
-        if (
-          !initialLocation &&
-          cData.branches &&
-          cData.branches.length === 1 &&
-          (!cData.branches[0].buildings || cData.branches[0].buildings.length === 0)
-        ) {
-          setAssignForm((prev) => ({
-            ...prev,
-            locationTarget: `branch:${cData.branches[0].id}`,
-          }));
-        }
       }
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Lỗi tải thiết bị có sẵn");
@@ -1949,9 +1931,7 @@ export default function CustomersPage() {
                                         <tbody>
                                           {c.equipment.map((eq) => {
                                             const locPath = formatLocationPath(eq, c);
-                                            const locStr =
-                                              [locPath, eq.locationNote].filter(Boolean).join(" • ") ||
-                                              "Tại trụ sở chính";
+                                            const locStr = [locPath, eq.locationNote].filter(Boolean).join(" • ");
 
                                             return (
                                               <tr key={eq.id}>
@@ -2002,23 +1982,25 @@ export default function CustomersPage() {
                                                 <td
                                                   className="text-secondary"
                                                   style={{ minWidth: "220px", whiteSpace: "normal", wordBreak: "break-word" }}
-                                                  title={locStr}
+                                                  title={locStr || undefined}
                                                 >
-                                                  <div className="d-flex align-items-start gap-1.5">
-                                                    <i className="fas fa-map-marker-alt text-danger opacity-75 flex-shrink-0 mt-1" style={{ fontSize: "11px" }}></i>
-                                                    {locPath ? (
-                                                      <span>
-                                                        <span className="text-dark fw-semibold">{locPath}</span>
-                                                        {eq.locationNote && (
-                                                          <span className="text-secondary small ms-1">({eq.locationNote})</span>
-                                                        )}
-                                                      </span>
-                                                    ) : eq.locationNote ? (
-                                                      <span className="text-dark fw-medium">{eq.locationNote}</span>
-                                                    ) : (
-                                                      <span className="text-muted fst-italic">Tại trụ sở chính</span>
-                                                    )}
-                                                  </div>
+                                                  {locPath || eq.locationNote ? (
+                                                    <div className="d-flex align-items-start gap-1.5">
+                                                      <i className="fas fa-map-marker-alt text-danger opacity-75 flex-shrink-0 mt-1" style={{ fontSize: "11px" }}></i>
+                                                      {locPath ? (
+                                                        <span>
+                                                          <span className="text-dark fw-semibold">{locPath}</span>
+                                                          {eq.locationNote && (
+                                                            <span className="text-secondary small ms-1">({eq.locationNote})</span>
+                                                          )}
+                                                        </span>
+                                                      ) : (
+                                                        <span className="text-dark fw-medium">{eq.locationNote}</span>
+                                                      )}
+                                                    </div>
+                                                  ) : (
+                                                    <span className="text-muted fst-italic">—</span>
+                                                  )}
                                                 </td>
                                                 <td className="font-monospace fw-semibold text-end">
                                                   {eq.currentCounter ? eq.currentCounter.toLocaleString("vi-VN") : "0"}
@@ -2507,10 +2489,7 @@ export default function CustomersPage() {
                       <tbody>
                         {detailCustomer.equipment.map((eq) => {
                           const locPath = formatLocationPath(eq, detailCustomer);
-                          const locStr =
-                            [locPath, eq.locationNote].filter(Boolean).join(" • ") ||
-                            detailCustomer.address ||
-                            "Tại trụ sở chính";
+                          const locStr = [locPath, eq.locationNote].filter(Boolean).join(" • ");
 
                           return (
                             <tr key={eq.id}>
@@ -2561,25 +2540,27 @@ export default function CustomersPage() {
                               <td
                                 className="small text-secondary cursor-pointer"
                                 style={{ minWidth: "220px", whiteSpace: "normal", wordBreak: "break-word" }}
-                                title={`Vị trí: ${locStr} (Bấm để đổi vị trí)`}
+                                title={locStr ? `Vị trí: ${locStr} (Bấm để đổi vị trí)` : "Bấm để gán vị trí"}
                                 onClick={() => openChangeLocationModal(eq, detailCustomer)}
                               >
                                 <div className="d-flex align-items-start justify-content-between gap-1">
-                                  <div className="d-flex align-items-start gap-1.5">
-                                    <i className="fas fa-map-marker-alt text-danger opacity-75 flex-shrink-0 mt-1" style={{ fontSize: "11px" }}></i>
-                                    {locPath ? (
-                                      <span>
-                                        <span className="text-dark fw-semibold">{locPath}</span>
-                                        {eq.locationNote && (
-                                          <span className="text-secondary small ms-1">({eq.locationNote})</span>
-                                        )}
-                                      </span>
-                                    ) : eq.locationNote ? (
-                                      <span className="text-dark fw-medium">{eq.locationNote}</span>
-                                    ) : (
-                                      <span className="text-muted fst-italic">{detailCustomer.address || "Tại trụ sở chính"}</span>
-                                    )}
-                                  </div>
+                                  {locPath || eq.locationNote ? (
+                                    <div className="d-flex align-items-start gap-1.5">
+                                      <i className="fas fa-map-marker-alt text-danger opacity-75 flex-shrink-0 mt-1" style={{ fontSize: "11px" }}></i>
+                                      {locPath ? (
+                                        <span>
+                                          <span className="text-dark fw-semibold">{locPath}</span>
+                                          {eq.locationNote && (
+                                            <span className="text-secondary small ms-1">({eq.locationNote})</span>
+                                          )}
+                                        </span>
+                                      ) : (
+                                        <span className="text-dark fw-medium">{eq.locationNote}</span>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    <span className="text-muted fst-italic">—</span>
+                                  )}
                                   <i className="fas fa-pen text-muted opacity-50 flex-shrink-0 mt-1" style={{ fontSize: "10px" }} title="Đổi vị trí"></i>
                                 </div>
                               </td>

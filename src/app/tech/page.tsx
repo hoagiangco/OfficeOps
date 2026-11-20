@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { toast } from "react-toastify";
 import { SignatureCanvas } from "@/components/SignatureCanvas";
+import { InfiniteScrollSentinel } from "@/components/InfiniteScrollSentinel";
 import { Loading } from "@/components/Loading";
 import { CameraQRScanner } from "@/components/CameraQRScanner";
 import FileManager from "@/components/FileManager";
@@ -232,8 +233,21 @@ export default function TechMobilePage() {
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  // Danh sách công việc
+  // Danh sách công việc (Cuộn tải dần 20 phiếu/lượt)
   const [tickets, setTickets] = useState<TechTicket[]>([]);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [totalMatching, setTotalMatching] = useState(0);
+  const [serverStats, setServerStats] = useState({
+    total: 0,
+    active: 0,
+    urgent: 0,
+    techInProgress: 0,
+    completed: 0,
+  });
+  const partsLoadedRef = useRef(false);
+  const fetchSeqRef = useRef(0);
   const [statusFilter, setStatusFilter] = useState<string>("ACTIVE_ALL");
   const [scopeFilter, setScopeFilter] = useState<"all" | "mine">("all");
   const [currentTime, setCurrentTime] = useState<number>(0);
@@ -346,135 +360,142 @@ export default function TechMobilePage() {
       .catch(() => router.push("/login"));
   }, [router]);
 
-  // Tải danh sách ticket của KTV này
-  const loadTickets = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch("/api/tickets?pageSize=100");
-      if (res.ok) {
-        const data = await res.json();
-        const items = Array.isArray(data) ? data : (data.items || []);
-        setTickets(items);
-      }
-    } catch {
-      toast.error("Không thể tải danh sách công việc");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  // Tải danh sách linh kiện trong kho
-  const loadParts = useCallback(async () => {
-    try {
-      const res = await fetch("/api/parts?pageSize=100");
-      if (res.ok) {
-        const data = await res.json();
-        setParts(data.items || []);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  useEffect(() => {
-    let ignore = false;
-    async function initData() {
-      try {
-        const [ticketsRes, partsRes, wtRes] = await Promise.all([
-          fetch("/api/tickets?pageSize=100"),
-          fetch("/api/parts?pageSize=100"),
-          fetch("/api/tickets/work-types"),
-        ]);
-        if (!ignore) {
-          if (wtRes.ok) {
-            const wtData = await wtRes.json();
-            if (Array.isArray(wtData.items)) {
-              for (const it of wtData.items) {
-                TICKET_TYPE_LABELS[it.code] = it.label;
-              }
-            }
-          }
-          if (ticketsRes.ok) {
-            const data = await ticketsRes.json();
-            setTickets(Array.isArray(data) ? data : (data.items || []));
-          }
-          if (partsRes.ok) {
-            const data = await partsRes.json();
-            setParts(data.items || []);
-          }
-        }
-      } catch {
-        if (!ignore) {
-          toast.error("Không thể tải dữ liệu khởi tạo");
-        }
-      } finally {
-        if (!ignore) {
-          setLoading(false);
-        }
-      }
-    }
-    initData();
-    return () => {
-      ignore = true;
-    };
-  }, []);
-
   // Quyền: Quản lý / Giám đốc / Điều phối được xem toàn bộ; KTV chỉ xem việc được phân công
   const isManager =
     profile?.role === "SUPER_ADMIN" ||
     profile?.role === "ADMIN" ||
     profile?.role === "DISPATCHER";
 
-  // Lọc theo phạm vi (việc của tôi vs toàn bộ hệ thống)
-  // - Kỹ thuật viên (FIELD_TECH): chỉ nhìn thấy công việc được phân công cho chính mình
-  // - Quản lý / Giám đốc: hiển thị đầy đủ, cho phép chuyển đổi giữa Toàn bộ và Của tôi
-  const scopedTickets = tickets.filter((t) => {
-    if (!isManager) {
-      return profile?.userId ? t.assigneeId === profile.userId : true;
-    }
-    if (scopeFilter === "mine" && profile?.userId) {
-      return t.assigneeId === profile.userId;
-    }
-    return true;
-  });
+  // Tải danh sách ticket theo từng trang (20 phiếu/lượt - hỗ trợ cuộn tải dần)
+  const fetchTicketsPage = useCallback(
+    async (targetPage: number, append: boolean) => {
+      const seq = ++fetchSeqRef.current;
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+      }
+      try {
+        const sp = new URLSearchParams();
+        sp.set("paginated", "1");
+        sp.set("page", String(targetPage));
+        sp.set("pageSize", "20");
 
-  // Số lượng thống kê nhanh
-  const totalCount = scopedTickets.length;
-  const activeCount = scopedTickets.filter(
-    (t) => !["COMPLETED", "CANCELLED"].includes(t.status)
-  ).length;
-  const urgentCount = scopedTickets.filter(
-    (t) => (t.priority === "URGENT" || t.priority === "HIGH") && !["COMPLETED", "CANCELLED"].includes(t.status)
-  ).length;
-  const inProgressCount = scopedTickets.filter(
-    (t) => t.status === "IN_PROGRESS" || t.status === "WAITING_PARTS"
-  ).length;
-  const completedCount = scopedTickets.filter((t) => t.status === "COMPLETED").length;
+        if (statusFilter === "URGENT") {
+          sp.set("status", "URGENT_ACTIVE");
+        } else if (statusFilter === "IN_PROGRESS") {
+          sp.set("status", "TECH_IN_PROGRESS");
+        } else if (statusFilter && statusFilter !== "ALL") {
+          sp.set("status", statusFilter);
+        }
 
-  // Lọc theo trạng thái
-  const filteredTickets = scopedTickets.filter((t) => {
-    if (statusFilter === "ACTIVE_ALL") {
-      return !["COMPLETED", "CANCELLED"].includes(t.status);
-    }
-    if (statusFilter === "URGENT") {
-      return (
-        (t.priority === "URGENT" || t.priority === "HIGH") &&
-        !["COMPLETED", "CANCELLED"].includes(t.status)
-      );
-    }
-    if (statusFilter === "IN_PROGRESS") {
-      return t.status === "IN_PROGRESS" || t.status === "WAITING_PARTS";
-    }
-    if (statusFilter === "COMPLETED") {
-      return t.status === "COMPLETED";
-    }
-    if (statusFilter === "ALL") {
-      return true;
-    }
-    return true;
-  });
+        if (isManager && scopeFilter === "mine" && profile?.userId) {
+          sp.set("assigneeId", profile.userId);
+        }
 
-  // Mở drawer xử lý ticket
+        const res = await fetch(`/api/tickets?${sp.toString()}`);
+        if (seq !== fetchSeqRef.current) return;
+        if (res.ok) {
+          const data = await res.json();
+          const items: TechTicket[] = Array.isArray(data) ? data : data.items || [];
+          if (append) {
+            setTickets((prev) => {
+              const merged = new Map<string, TechTicket>();
+              for (const item of prev) merged.set(item.id, item);
+              for (const item of items) merged.set(item.id, item);
+              return Array.from(merged.values());
+            });
+          } else {
+            setTickets(items);
+          }
+          setPage(targetPage);
+          setTotalMatching(typeof data.total === "number" ? data.total : items.length);
+          setHasMore(Boolean(data.hasMore));
+          if (data.stats) {
+            setServerStats({
+              total: data.stats.total ?? 0,
+              active: data.stats.active ?? 0,
+              urgent: data.stats.urgent ?? 0,
+              techInProgress: data.stats.techInProgress ?? 0,
+              completed: data.stats.completed ?? 0,
+            });
+          }
+        }
+      } catch {
+        if (seq === fetchSeqRef.current) {
+          toast.error("Không thể tải danh sách công việc");
+        }
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [statusFilter, scopeFilter, isManager, profile?.userId]
+  );
+
+  const loadTickets = useCallback(async () => {
+    await fetchTicketsPage(1, false);
+  }, [fetchTicketsPage]);
+
+  const handleLoadMoreTickets = useCallback(() => {
+    if (loading || loadingMore || !hasMore) return;
+    fetchTicketsPage(page + 1, true);
+  }, [loading, loadingMore, hasMore, page, fetchTicketsPage]);
+
+  // Tải danh sách linh kiện trong kho (chỉ tải khi cần)
+  const loadParts = useCallback(async () => {
+    try {
+      const res = await fetch("/api/parts?pageSize=100");
+      if (res.ok) {
+        const data = await res.json();
+        setParts(data.items || []);
+        partsLoadedRef.current = true;
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Tải danh mục loại công việc 1 lần
+  useEffect(() => {
+    fetch("/api/tickets/work-types")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((wtData) => {
+        if (wtData && Array.isArray(wtData.items)) {
+          for (const it of wtData.items) {
+            TICKET_TYPE_LABELS[it.code] = it.label;
+          }
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+  }, []);
+
+  // Tự động tải lại trang 1 khi đổi bộ lọc trạng thái hoặc phạm vi
+  useEffect(() => {
+    fetchTicketsPage(1, false);
+  }, [fetchTicketsPage]);
+
+  // Lazy-load kho linh kiện khi KTV mở tab Kho hoặc bước Xin linh kiện
+  useEffect(() => {
+    if ((activeTab === "parts" || actionStep === "parts") && !partsLoadedRef.current) {
+      loadParts();
+    }
+  }, [activeTab, actionStep, loadParts]);
+
+  // Số lượng thống kê nhanh (lấy từ server nên luôn chính xác dù đang tải từng phần)
+  const totalCount = serverStats.total;
+  const activeCount = serverStats.active;
+  const urgentCount = serverStats.urgent;
+  const inProgressCount = serverStats.techInProgress;
+  const completedCount = serverStats.completed;
+
+  const filteredTickets = tickets;
+
+  // Mở drawer xử lý ticket (kèm tải chi tiết đầy đủ ảnh & chữ ký của phiếu này)
   const openTicketAction = (t: TechTicket) => {
     setSelectedTicket(t);
     setDiagnosis(t.diagnosis || "");
@@ -489,6 +510,20 @@ export default function TechMobilePage() {
     setShowReopenBox(false);
     setReopenReason("");
     setActionStep("detail");
+
+    // Tải chi tiết đầy đủ (attachments, customerSignature) trong nền để danh sách chính luôn nhẹ
+    fetch(`/api/tickets/${t.id}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((detail) => {
+        if (!detail || !detail.id) return;
+        setSelectedTicket((prev) => (prev && prev.id === detail.id ? { ...prev, ...detail } : prev));
+        if (detail.customerSignature && !detail.customerSignature.includes("[DEMO_SIGNATURE]")) {
+          setSignature(detail.customerSignature);
+        }
+      })
+      .catch(() => {
+        // giữ nguyên dữ liệu cơ bản nếu offline
+      });
   };
 
   // Mở lại phiếu đã hoàn thành về Đang xử lý
@@ -1560,6 +1595,14 @@ export default function TechMobilePage() {
                     </div>
                   );
                 })}
+                <InfiniteScrollSentinel
+                  hasMore={hasMore}
+                  loading={loadingMore}
+                  onLoadMore={handleLoadMoreTickets}
+                  loadedCount={filteredTickets.length}
+                  totalCount={totalMatching}
+                  itemLabel="phiếu công việc"
+                />
               </div>
             )}
           </div>

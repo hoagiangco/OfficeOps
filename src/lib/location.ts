@@ -167,11 +167,6 @@ export function formatLocationPath(
         return foundBranch.name;
       }
     }
-
-    // Nếu khách hàng chỉ có duy nhất 1 chi nhánh và thiết bị chưa chọn cấp nào, hiển thị chi nhánh đó
-    if (customerFallback.branches.length === 1 && !eq.branchId && !eq.buildingId && !eq.departmentId) {
-      return customerFallback.branches[0].name;
-    }
   }
 
   return "";

@@ -173,7 +173,7 @@ export default function ChangeEquipmentLocationModal({
   const currentPath = formatLocationPath(equipment, activeCustomer);
   const currentFull =
     [currentPath, equipment.locationNote].filter(Boolean).join(" • ") ||
-    "Tại trụ sở chính";
+    "Chưa gán vị trí";
 
   return (
     <ModalShell

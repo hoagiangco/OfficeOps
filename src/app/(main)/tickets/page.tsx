@@ -1,12 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { toast } from "react-toastify";
 import { ModalShell } from "@/components/ModalShell";
 import CreateTicketModal from "@/components/CreateTicketModal";
 import FileManager from "@/components/FileManager";
 import { ActiveFilterChips, type FilterChip } from "@/components/ActiveFilterChips";
+import { InfiniteScrollSentinel } from "@/components/InfiniteScrollSentinel";
 import { Loading } from "@/components/Loading";
 import { SignatureCanvas } from "@/components/SignatureCanvas";
 import { exportToCsv } from "@/lib/csv";
@@ -139,19 +140,37 @@ interface CurrentUser {
 export default function TicketsPage() {
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [tickets, setTickets] = useState<TicketItem[]>([]);
-  const [customers, setCustomers] = useState<CustomerOption[]>([]);
-  const [equipmentList, setEquipmentList] = useState<EquipmentOption[]>([]);
   const [technicians, setTechnicians] = useState<TechOption[]>([]);
   const [parts, setParts] = useState<PartOption[]>([]);
+  const partsLoadedRef = useRef(false);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [page, setPage] = useState(1);
+  const [totalTickets, setTotalTickets] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [serverStats, setServerStats] = useState({
+    total: 0,
+    pending: 0,
+    inProgress: 0,
+    waitingParts: 0,
+    completed: 0,
+  });
   const [viewMode, setViewMode] = useState<"table" | "card">("table");
+  const tableScrollRef = useRef<HTMLDivElement>(null);
+  const fetchSeqRef = useRef(0);
 
   // Filters
   const [q, setQ] = useState("");
+  const [debouncedQ, setDebouncedQ] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
   const [priorityFilter, setPriorityFilter] = useState("");
   const [typeFilter, setTypeFilter] = useState("");
   const [assigneeFilter, setAssigneeFilter] = useState("");
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQ(q.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [q]);
 
   // Create / Edit Modal
   const [showCreateModal, setShowCreateModal] = useState(false);
@@ -222,60 +241,116 @@ export default function TicketsPage() {
   const isSelectedCancelled = selectedTicket?.status === "CANCELLED";
   const isSelectedLocked = isSelectedCancelled || (isSelectedCompleted && !isSuperAdmin);
 
-  const fetchAll = async () => {
-    setLoading(true);
-    try {
-      const [meRes, tkRes, custRes, eqRes, techRes, partRes, wtRes] = await Promise.all([
-        fetch("/api/auth/me"),
-        fetch("/api/tickets"),
-        fetch("/api/customers?pageSize=100"),
-        fetch("/api/equipment?pageSize=100"),
-        fetch("/api/dispatch/technicians"),
-        fetch("/api/parts?pageSize=100"),
-        fetch("/api/tickets/work-types"),
-      ]);
-      if (wtRes.ok) {
-        const wtData = await wtRes.json();
-        if (Array.isArray(wtData.items) && wtData.items.length > 0) {
-          for (const it of wtData.items) {
-            TICKET_TYPE_LABELS[it.code] = it.label;
-          }
-          setWorkTypesList(wtData.items.map((it: { code: string; label: string }) => ({ code: it.code, label: it.label })));
+  const PAGE_SIZE = 30;
+
+  const fetchTicketsPage = useCallback(
+    async (targetPage: number, append: boolean) => {
+      const seq = ++fetchSeqRef.current;
+      if (append) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+      }
+      try {
+        const sp = new URLSearchParams();
+        sp.set("paginated", "1");
+        sp.set("page", String(targetPage));
+        sp.set("pageSize", String(PAGE_SIZE));
+        if (statusFilter) {
+          sp.set("status", statusFilter === "IN_PROGRESS" ? "IN_PROGRESS_GROUP" : statusFilter);
+        }
+        if (priorityFilter) sp.set("priority", priorityFilter);
+        if (typeFilter) sp.set("type", typeFilter);
+        if (assigneeFilter) sp.set("assigneeId", assigneeFilter);
+        if (debouncedQ) sp.set("q", debouncedQ);
+
+        const tkRes = await fetch(`/api/tickets?${sp.toString()}`);
+        if (seq !== fetchSeqRef.current) return;
+        if (!tkRes.ok) throw new Error("Lỗi tải danh sách phiếu kỹ thuật");
+        const d = await tkRes.json();
+        const incoming: TicketItem[] = Array.isArray(d) ? d : d.items || [];
+
+        if (append) {
+          setTickets((prev) => {
+            const merged = new Map<string, TicketItem>();
+            for (const item of prev) merged.set(item.id, item);
+            for (const item of incoming) merged.set(item.id, item);
+            return Array.from(merged.values());
+          });
+        } else {
+          setTickets(incoming);
+        }
+
+        setPage(targetPage);
+        setTotalTickets(typeof d.total === "number" ? d.total : incoming.length);
+        setHasMore(Boolean(d.hasMore));
+        if (d.stats) {
+          setServerStats({
+            total: d.stats.total ?? 0,
+            pending: d.stats.pending ?? 0,
+            inProgress: d.stats.inProgress ?? 0,
+            waitingParts: d.stats.waitingParts ?? 0,
+            completed: d.stats.completed ?? 0,
+          });
+        }
+      } catch {
+        if (seq === fetchSeqRef.current) {
+          toast.error("Lỗi tải danh sách phiếu kỹ thuật");
+        }
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setLoading(false);
+          setLoadingMore(false);
         }
       }
-      if (meRes.ok) {
-        const me = await meRes.json();
-        setCurrentUser(me);
-      }
-      if (tkRes.ok) {
-        const d = await tkRes.json();
-        setTickets(Array.isArray(d) ? d : d.items || []);
-      }
-      if (custRes.ok) {
-        const d = await custRes.json();
-        setCustomers(Array.isArray(d) ? d : d.items || []);
-      }
-      if (eqRes.ok) {
-        const d = await eqRes.json();
-        setEquipmentList(Array.isArray(d) ? d : d.items || []);
-      }
-      if (techRes.ok) {
-        const d = await techRes.json();
-        setTechnicians(Array.isArray(d) ? d : d.items || []);
-      }
-      if (partRes.ok) {
-        const d = await partRes.json();
-        setParts(Array.isArray(d) ? d : d.items || []);
-      }
-    } catch {
-      toast.error("Lỗi tải danh sách phiếu kỹ thuật");
-    } finally {
-      setLoading(false);
-    }
-  };
+    },
+    [statusFilter, priorityFilter, typeFilter, assigneeFilter, debouncedQ]
+  );
 
+  const fetchAll = useCallback(async () => {
+    await fetchTicketsPage(1, false);
+  }, [fetchTicketsPage]);
+
+  const handleLoadMore = useCallback(() => {
+    if (loading || loadingMore || !hasMore) return;
+    fetchTicketsPage(page + 1, true);
+  }, [loading, loadingMore, hasMore, page, fetchTicketsPage]);
+
+  // Tải metadata 1 lần lúc mới vào trang (chỉ gọi các API nhẹ thực sự cần thiết)
   useEffect(() => {
-    fetchAll();
+    Promise.all([
+      fetch("/api/auth/me"),
+      fetch("/api/dispatch/technicians"),
+      fetch("/api/tickets/work-types"),
+    ])
+      .then(async ([meRes, techRes, wtRes]) => {
+        if (wtRes.ok) {
+          const wtData = await wtRes.json();
+          if (Array.isArray(wtData.items) && wtData.items.length > 0) {
+            for (const it of wtData.items) {
+              TICKET_TYPE_LABELS[it.code] = it.label;
+            }
+            setWorkTypesList(
+              wtData.items.map((it: { code: string; label: string }) => ({
+                code: it.code,
+                label: it.label,
+              }))
+            );
+          }
+        }
+        if (meRes.ok) {
+          const me = await meRes.json();
+          setCurrentUser(me);
+        }
+        if (techRes.ok) {
+          const d = await techRes.json();
+          setTechnicians(Array.isArray(d) ? d : d.items || []);
+        }
+      })
+      .catch(() => {
+        // ignore metadata init errors
+      });
+
     if (typeof window !== "undefined") {
       const sp = new URLSearchParams(window.location.search);
       const tid = sp.get("ticketId") || sp.get("id");
@@ -283,11 +358,29 @@ export default function TicketsPage() {
         openDetailModal(tid);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Tự động tải lại từ trang 1 khi bộ lọc hoặc từ khóa tìm kiếm thay đổi
+  useEffect(() => {
+    fetchTicketsPage(1, false);
+  }, [fetchTicketsPage]);
 
   const openDetailModal = async (ticketId: string) => {
     setLoadingDetail(true);
     setActiveTab("workflow");
+    // Lazy-load danh sách linh kiện kho khi lần đầu mở modal xử lý phiếu
+    if (!partsLoadedRef.current) {
+      partsLoadedRef.current = true;
+      fetch("/api/parts?pageSize=100")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d) setParts(Array.isArray(d) ? d : d.items || []);
+        })
+        .catch(() => {
+          partsLoadedRef.current = false;
+        });
+    }
     try {
       const res = await fetch(`/api/tickets/${ticketId}`);
       if (!res.ok) throw new Error("Không tải được chi tiết phiếu");
@@ -764,16 +857,8 @@ export default function TicketsPage() {
     }
   };
 
-  // Counts
-  const stats = useMemo(() => {
-    return {
-      total: tickets.length,
-      pending: tickets.filter((t) => t.status === "PENDING").length,
-      inProgress: tickets.filter((t) => ["ASSIGNED", "IN_PROGRESS"].includes(t.status)).length,
-      waitingParts: tickets.filter((t) => t.status === "WAITING_PARTS").length,
-      completed: tickets.filter((t) => t.status === "COMPLETED").length,
-    };
-  }, [tickets]);
+  // Counts (lấy từ server để luôn chính xác ngay cả khi đang cuộn tải từng phần)
+  const stats = serverStats;
 
   const handleExportCsv = () => {
     exportToCsv(
@@ -1185,6 +1270,7 @@ export default function TicketsPage() {
         <Loading text="Đang tải danh sách phiếu kỹ thuật..." />
       ) : viewMode === "table" ? (
         <div
+          ref={tableScrollRef}
           className="table-responsive bg-white rounded shadow-sm border"
           style={{ maxHeight: "calc(100vh - 250px)" }}
         >
@@ -1475,10 +1561,20 @@ export default function TicketsPage() {
               )}
             </tbody>
           </table>
+          <InfiniteScrollSentinel
+            hasMore={hasMore}
+            loading={loadingMore}
+            onLoadMore={handleLoadMore}
+            loadedCount={filteredTickets.length}
+            totalCount={totalTickets}
+            itemLabel="phiếu kỹ thuật"
+            scrollContainerRef={tableScrollRef}
+          />
         </div>
       ) : (
         /* Chế độ Thẻ Mobile cho Kỹ thuật viên */
-        <div className="row g-3">
+        <>
+          <div className="row g-3">
           {filteredTickets.map((t) => (
             <div key={t.id} className="col-md-6 col-lg-4">
               <div className="card shadow-sm h-100 border">
@@ -1635,7 +1731,16 @@ export default function TicketsPage() {
               </div>
             </div>
           ))}
-        </div>
+          </div>
+          <InfiniteScrollSentinel
+            hasMore={hasMore}
+            loading={loadingMore}
+            onLoadMore={handleLoadMore}
+            loadedCount={filteredTickets.length}
+            totalCount={totalTickets}
+            itemLabel="phiếu kỹ thuật"
+          />
+        </>
       )}
 
       {/* Modal 1: Tiếp nhận & Tạo / Chỉnh sửa Ticket */}

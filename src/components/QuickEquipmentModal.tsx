@@ -236,18 +236,6 @@ export default function QuickEquipmentModal({
         if (custRes.status === "fulfilled" && custRes.value) {
           loadedCust = custRes.value;
           setCustDetail(loadedCust);
-
-          // Tự động chọn vị trí nếu khách hàng chỉ có duy nhất 1 chi nhánh chưa chia tòa nhà
-          if (
-            loadedCust.branches &&
-            loadedCust.branches.length === 1 &&
-            (!loadedCust.branches[0].buildings || loadedCust.branches[0].buildings.length === 0)
-          ) {
-            setFormData((prev) => ({
-              ...prev,
-              locationTarget: `branch:${loadedCust.branches[0].id}`,
-            }));
-          }
         }
 
         // Hợp đồng áp dụng
