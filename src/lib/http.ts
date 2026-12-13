@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { z } from "zod";
+import { normalizeVietnameseSearch } from "@/lib/vietnamese";
+
+export { normalizeVietnameseSearch };
 
 export class HttpError extends Error {
   status: number;
@@ -10,21 +13,33 @@ export class HttpError extends Error {
   }
 }
 
+function normalizeStringsToNFC(val: unknown, stripEmpty: boolean): unknown {
+  if (typeof val === "string") {
+    const normalized = val.normalize("NFC");
+    if (stripEmpty && normalized === "") return undefined;
+    return normalized;
+  }
+  if (Array.isArray(val)) {
+    return val.map((item) => normalizeStringsToNFC(item, false));
+  }
+  if (val && typeof val === "object") {
+    return Object.fromEntries(
+      Object.entries(val as Record<string, unknown>).map(([k, v]) => {
+        if (stripEmpty && (v === null || v === "")) return [k, undefined];
+        return [k, normalizeStringsToNFC(v, false)];
+      }),
+    );
+  }
+  return val;
+}
+
 /** Đọc & validate body JSON. Trả về { data } hoặc { error } (NextResponse 400). */
 export async function parseBody<T extends z.ZodTypeAny>(
   req: Request,
   schema: T,
 ): Promise<{ data: z.infer<T>; error?: undefined } | { data?: undefined; error: NextResponse }> {
   const raw = await req.json().catch(() => null);
-  let input = raw;
-  if (req.method === "POST" && raw && typeof raw === "object" && !Array.isArray(raw)) {
-    input = Object.fromEntries(
-      Object.entries(raw as Record<string, unknown>).map(([k, v]) => [
-        k,
-        v === null || v === "" ? undefined : v,
-      ]),
-    );
-  }
+  const input = normalizeStringsToNFC(raw, req.method === "POST");
   const parsed = schema.safeParse(input);
   if (!parsed.success) {
     const firstIssue = parsed.error.issues[0]?.message;

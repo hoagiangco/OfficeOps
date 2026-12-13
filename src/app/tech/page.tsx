@@ -21,6 +21,11 @@ import { ChangePasswordModal } from "@/components/ChangePasswordModal";
 import { OfflineSyncManager } from "@/components/tech/OfflineSyncManager";
 import { enqueueAction } from "@/lib/offlineQueue";
 import { MeterOcrModal } from "@/components/ocr/MeterOcrModal";
+import {
+  clearClientAuthMeta,
+  performClientLogout,
+  saveClientAuthMeta,
+} from "@/lib/clientAuth";
 
 interface TechTicketAttachment {
   id: string;
@@ -28,6 +33,17 @@ interface TechTicketAttachment {
   kind: string;
   createdAt: string;
 }
+
+interface TechTicketsCacheEntry {
+  items: TechTicket[];
+  total: number;
+  page: number;
+  hasMore: boolean;
+  timestamp: number;
+}
+
+const TECH_FILTER_CACHE_TTL_MS = 15000;
+const TECH_FILTER_CACHE_MAX_ENTRIES = 20;
 
 interface TechTicket {
   id: string;
@@ -232,6 +248,7 @@ export default function TechMobilePage() {
   const [activeTab, setActiveTab] = useState<"jobs" | "parts" | "profile">("jobs");
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   // Danh sách công việc (Cuộn tải dần 20 phiếu/lượt)
   const [tickets, setTickets] = useState<TechTicket[]>([]);
@@ -239,6 +256,7 @@ export default function TechMobilePage() {
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [totalMatching, setTotalMatching] = useState(0);
+  const [allScopeTotal, setAllScopeTotal] = useState<number | null>(null);
   const [serverStats, setServerStats] = useState({
     total: 0,
     active: 0,
@@ -248,6 +266,10 @@ export default function TechMobilePage() {
   });
   const partsLoadedRef = useRef(false);
   const fetchSeqRef = useRef(0);
+  const filterCacheRef = useRef<Map<string, TechTicketsCacheEntry>>(new Map());
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const hasLoadedOnceRef = useRef(false);
+  const statsLoadedScopeRef = useRef<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("ACTIVE_ALL");
   const [scopeFilter, setScopeFilter] = useState<"all" | "mine">("all");
   const [currentTime, setCurrentTime] = useState<number>(0);
@@ -351,13 +373,31 @@ export default function TechMobilePage() {
 
   // Tải thông tin tài khoản
   useEffect(() => {
-    fetch("/api/auth/me")
+    fetch("/api/auth/me", {
+      credentials: "same-origin",
+      cache: "no-store",
+    })
       .then((res) => {
         if (!res.ok) throw new Error("Chưa đăng nhập");
         return res.json();
       })
-      .then((data) => setProfile(data))
-      .catch(() => router.push("/login"));
+      .then((data) => {
+        setProfile(data);
+        if (data?.id && data?.session?.expiresAt) {
+          saveClientAuthMeta({
+            userId: data.id,
+            name: data.name || "",
+            role: data.role || "",
+            issuedAt: data.session.issuedAt || "",
+            expiresAt: data.session.expiresAt,
+            rememberMe: data.session.rememberMe !== false,
+          });
+        }
+      })
+      .catch(() => {
+        clearClientAuthMeta(false);
+        router.replace("/login?expired=1");
+      });
   }, [router]);
 
   // Quyền: Quản lý / Giám đốc / Điều phối được xem toàn bộ; KTV chỉ xem việc được phân công
@@ -366,20 +406,54 @@ export default function TechMobilePage() {
     profile?.role === "ADMIN" ||
     profile?.role === "DISPATCHER";
 
+  const currentScopeKey = `${isManager ? scopeFilter : "tech"}:${profile?.userId || ""}`;
+  const currentFilterKey = JSON.stringify({ st: statusFilter, sc: currentScopeKey });
+
   // Tải danh sách ticket theo từng trang (20 phiếu/lượt - hỗ trợ cuộn tải dần)
   const fetchTicketsPage = useCallback(
-    async (targetPage: number, append: boolean) => {
+    async (targetPage: number, append: boolean, options?: { force?: boolean }) => {
       const seq = ++fetchSeqRef.current;
-      if (append) {
-        setLoadingMore(true);
+      let signal: AbortSignal | undefined;
+
+      if (!append) {
+        abortControllerRef.current?.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        signal = controller.signal;
+
+        const cached = !options?.force ? filterCacheRef.current.get(currentFilterKey) : undefined;
+        if (cached) {
+          setTickets(cached.items);
+          setPage(cached.page);
+          setTotalMatching(cached.total);
+          setHasMore(cached.hasMore);
+          setLoading(false);
+          if (
+            Date.now() - cached.timestamp < TECH_FILTER_CACHE_TTL_MS &&
+            statsLoadedScopeRef.current === currentScopeKey
+          ) {
+            setIsRefreshing(false);
+            return;
+          }
+          setIsRefreshing(true);
+        } else if (!hasLoadedOnceRef.current) {
+          setLoading(true);
+        } else {
+          setIsRefreshing(true);
+        }
       } else {
-        setLoading(true);
+        setLoadingMore(true);
       }
+
+      const needStats =
+        !append && (Boolean(options?.force) || statsLoadedScopeRef.current !== currentScopeKey);
+
       try {
         const sp = new URLSearchParams();
         sp.set("paginated", "1");
         sp.set("page", String(targetPage));
         sp.set("pageSize", "20");
+        if (!needStats) sp.set("includeStats", "0");
 
         if (statusFilter === "URGENT") {
           sp.set("status", "URGENT_ACTIVE");
@@ -393,12 +467,30 @@ export default function TechMobilePage() {
           sp.set("assigneeId", profile.userId);
         }
 
-        const res = await fetch(`/api/tickets?${sp.toString()}`);
+        const res = await fetch(`/api/tickets?${sp.toString()}`, signal ? { signal } : undefined);
         if (seq !== fetchSeqRef.current) return;
         if (res.ok) {
           const data = await res.json();
+          if (seq !== fetchSeqRef.current) return;
           const items: TechTicket[] = Array.isArray(data) ? data : data.items || [];
+          const nextTotal = typeof data.total === "number" ? data.total : items.length;
+          const nextHasMore = Boolean(data.hasMore);
+
           if (append) {
+            const existingEntry = filterCacheRef.current.get(currentFilterKey);
+            if (existingEntry) {
+              const mergedMap = new Map<string, TechTicket>();
+              for (const item of existingEntry.items) mergedMap.set(item.id, item);
+              for (const item of items) mergedMap.set(item.id, item);
+              filterCacheRef.current.set(currentFilterKey, {
+                items: Array.from(mergedMap.values()),
+                total: nextTotal,
+                page: targetPage,
+                hasMore: nextHasMore,
+                timestamp: Date.now(),
+              });
+            }
+
             setTickets((prev) => {
               const merged = new Map<string, TechTicket>();
               for (const item of prev) merged.set(item.id, item);
@@ -406,14 +498,37 @@ export default function TechMobilePage() {
               return Array.from(merged.values());
             });
           } else {
+            if (
+              !filterCacheRef.current.has(currentFilterKey) &&
+              filterCacheRef.current.size >= TECH_FILTER_CACHE_MAX_ENTRIES
+            ) {
+              const firstKey = filterCacheRef.current.keys().next().value;
+              if (firstKey !== undefined) {
+                filterCacheRef.current.delete(firstKey);
+              }
+            }
+            filterCacheRef.current.set(currentFilterKey, {
+              items,
+              total: nextTotal,
+              page: targetPage,
+              hasMore: nextHasMore,
+              timestamp: Date.now(),
+            });
             setTickets(items);
           }
+
+          hasLoadedOnceRef.current = true;
           setPage(targetPage);
-          setTotalMatching(typeof data.total === "number" ? data.total : items.length);
-          setHasMore(Boolean(data.hasMore));
+          setTotalMatching(nextTotal);
+          setHasMore(nextHasMore);
           if (data.stats) {
+            statsLoadedScopeRef.current = currentScopeKey;
+            const nextStatsTotal = data.stats.total ?? 0;
+            if (scopeFilter === "all") {
+              setAllScopeTotal(nextStatsTotal);
+            }
             setServerStats({
-              total: data.stats.total ?? 0,
+              total: nextStatsTotal,
               active: data.stats.active ?? 0,
               urgent: data.stats.urgent ?? 0,
               techInProgress: data.stats.techInProgress ?? 0,
@@ -421,28 +536,33 @@ export default function TechMobilePage() {
             });
           }
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof Error && err.name === "AbortError") return;
         if (seq === fetchSeqRef.current) {
           toast.error("Không thể tải danh sách công việc");
         }
       } finally {
         if (seq === fetchSeqRef.current) {
           setLoading(false);
+          setIsRefreshing(false);
           setLoadingMore(false);
         }
       }
     },
-    [statusFilter, scopeFilter, isManager, profile?.userId]
+    [currentFilterKey, currentScopeKey, statusFilter, scopeFilter, isManager, profile?.userId]
   );
 
   const loadTickets = useCallback(async () => {
-    await fetchTicketsPage(1, false);
+    filterCacheRef.current.clear();
+    statsLoadedScopeRef.current = null;
+    await fetchTicketsPage(1, false, { force: true });
   }, [fetchTicketsPage]);
 
   const handleLoadMoreTickets = useCallback(() => {
-    if (loading || loadingMore || !hasMore) return;
+    if (loading || isRefreshing || loadingMore || !hasMore) return;
     fetchTicketsPage(page + 1, true);
-  }, [loading, loadingMore, hasMore, page, fetchTicketsPage]);
+  }, [loading, isRefreshing, loadingMore, hasMore, page, fetchTicketsPage]);
 
   // Tải danh sách linh kiện trong kho (chỉ tải khi cần)
   const loadParts = useCallback(async () => {
@@ -1034,8 +1154,9 @@ export default function TechMobilePage() {
   };
 
   const handleLogout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
+    await performClientLogout();
+    router.replace("/login");
+    router.refresh();
   };
 
   return (
@@ -1122,7 +1243,8 @@ export default function TechMobilePage() {
                     style={{ fontSize: "11.5px" }}
                     onClick={() => setScopeFilter("all")}
                   >
-                    <i className="fas fa-globe me-1"></i> Toàn bộ ({tickets.length})
+                    <i className="fas fa-globe me-1"></i> Toàn bộ (
+                    {(allScopeTotal ?? totalCount).toLocaleString("vi-VN")})
                   </button>
                   <button
                     type="button"
@@ -1263,7 +1385,29 @@ export default function TechMobilePage() {
               <div className="py-5 text-center">
                 <Loading />
               </div>
-            ) : filteredTickets.length === 0 ? (
+            ) : (
+              <div className="position-relative">
+                {isRefreshing && (
+                  <div
+                    className="position-absolute top-0 end-0 m-2 px-2.5 py-1 bg-white border rounded shadow-sm d-inline-flex align-items-center gap-1.5 small text-primary fw-medium"
+                    style={{ zIndex: 20, fontSize: "11.5px" }}
+                  >
+                    <span
+                      className="spinner-border spinner-border-sm"
+                      role="status"
+                      style={{ width: "0.85rem", height: "0.85rem" }}
+                    ></span>
+                    <span>Đang tải...</span>
+                  </div>
+                )}
+                <div
+                  style={{
+                    opacity: isRefreshing ? 0.55 : 1,
+                    transition: "opacity 0.15s ease",
+                    pointerEvents: isRefreshing ? "none" : "auto",
+                  }}
+                >
+                  {filteredTickets.length === 0 ? (
               <div className="text-center py-5 border rounded-3 bg-light my-3">
                 <i className="fas fa-check-circle fa-2x text-success mb-2"></i>
                 <div className="fw-bold">Không có phiếu kỹ thuật nào!</div>
@@ -1603,6 +1747,9 @@ export default function TechMobilePage() {
                   totalCount={totalMatching}
                   itemLabel="phiếu công việc"
                 />
+              </div>
+            )}
+                </div>
               </div>
             )}
           </div>

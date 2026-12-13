@@ -4,7 +4,7 @@ import { z } from "zod";
 import { Role } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth";
-import { pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
+import { normalizeVietnameseSearch, pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
 
 const userCreateSchema = z.object({
   name: z.string().trim().min(1, "Vui lòng nhập họ tên"),
@@ -26,20 +26,29 @@ export const GET = withErrors(async (req: Request) => {
   const role = sp.get("role");
   const isActive = sp.get("isActive");
 
-  const where = {
+  const baseWhere = {
     ...(role && role in Role ? { role: role as Role } : {}),
     ...(isActive === "true" ? { isActive: true } : isActive === "false" ? { isActive: false } : {}),
-    ...(q
-      ? {
-          OR: [
-            { name: { contains: q, mode: "insensitive" as const } },
-            { email: { contains: q, mode: "insensitive" as const } },
-            { phone: { contains: q } },
-            { region: { contains: q, mode: "insensitive" as const } },
-          ],
-        }
-      : {}),
   };
+
+  let where: Record<string, unknown> = baseWhere;
+  if (q && q.trim()) {
+    const normalizedQ = normalizeVietnameseSearch(q);
+    if (normalizedQ) {
+      const candidates = await prisma.user.findMany({
+        where: baseWhere,
+        select: { id: true, name: true, email: true, phone: true, region: true },
+      });
+      const matchedIds = candidates
+        .filter((u) =>
+          [u.name, u.email, u.phone, u.region].some((f) =>
+            normalizeVietnameseSearch(f).includes(normalizedQ)
+          )
+        )
+        .map((u) => u.id);
+      where = { ...baseWhere, id: { in: matchedIds } };
+    }
+  }
 
   const [items, total] = await Promise.all([
     prisma.user.findMany({

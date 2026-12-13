@@ -2,6 +2,7 @@ import { prisma } from "@/lib/prisma";
 
 const SETTING_KEY_TICKET_EQUIPMENTS_MAP = "TICKET_EQUIPMENTS_MAP";
 const SETTING_KEY_TICKET_EQUIPMENT_TASKS_MAP = "TICKET_EQUIPMENT_TASKS_MAP";
+const CACHE_TTL_MS = 5 * 60 * 1000;
 
 export interface TicketEquipmentTask {
   equipmentId: string;
@@ -10,17 +11,43 @@ export interface TicketEquipmentTask {
   counter?: number | null;
 }
 
+const globalForTicketEquipments = globalThis as unknown as {
+  ticketEquipmentsMapCache?: { data: Record<string, string[]>; expiresAt: number } | null;
+  ticketEquipmentTasksMapCache?: {
+    data: Record<string, Record<string, TicketEquipmentTask>>;
+    expiresAt: number;
+  } | null;
+};
+
 /**
  * Bảng ánh xạ ticketId -> danh sách tất cả equipmentIds được chọn trên phiếu (hỗ trợ nhiều máy trên 1 phiếu máy)
  */
 export async function getTicketEquipmentsMap(): Promise<Record<string, string[]>> {
+  const now = Date.now();
+  const cached = globalForTicketEquipments.ticketEquipmentsMapCache;
+  if (cached && now < cached.expiresAt) {
+    return cached.data;
+  }
+
   try {
     const record = await prisma.systemSetting.findUnique({
       where: { key: SETTING_KEY_TICKET_EQUIPMENTS_MAP },
     });
-    if (!record || !record.value) return {};
+    if (!record || !record.value) {
+      globalForTicketEquipments.ticketEquipmentsMapCache = {
+        data: {},
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      return {};
+    }
     const parsed = JSON.parse(record.value);
-    if (!parsed || typeof parsed !== "object") return {};
+    if (!parsed || typeof parsed !== "object") {
+      globalForTicketEquipments.ticketEquipmentsMapCache = {
+        data: {},
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      return {};
+    }
 
     const clean: Record<string, string[]> = {};
     for (const [ticketId, val] of Object.entries(parsed)) {
@@ -33,6 +60,10 @@ export async function getTicketEquipmentsMap(): Promise<Record<string, string[]>
         }
       }
     }
+    globalForTicketEquipments.ticketEquipmentsMapCache = {
+      data: clean,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    };
     return clean;
   } catch {
     return {};
@@ -48,6 +79,10 @@ export async function saveTicketEquipmentsMap(map: Record<string, string[]>): Pr
       value: JSON.stringify(map),
     },
   });
+  globalForTicketEquipments.ticketEquipmentsMapCache = {
+    data: { ...map },
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  };
 }
 
 /**
@@ -57,13 +92,31 @@ export async function saveTicketEquipmentsMap(map: Record<string, string[]>): Pr
 export async function getTicketEquipmentTasksMap(): Promise<
   Record<string, Record<string, TicketEquipmentTask>>
 > {
+  const now = Date.now();
+  const cached = globalForTicketEquipments.ticketEquipmentTasksMapCache;
+  if (cached && now < cached.expiresAt) {
+    return cached.data;
+  }
+
   try {
     const record = await prisma.systemSetting.findUnique({
       where: { key: SETTING_KEY_TICKET_EQUIPMENT_TASKS_MAP },
     });
-    if (!record || !record.value) return {};
+    if (!record || !record.value) {
+      globalForTicketEquipments.ticketEquipmentTasksMapCache = {
+        data: {},
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      return {};
+    }
     const parsed = JSON.parse(record.value);
-    if (!parsed || typeof parsed !== "object") return {};
+    if (!parsed || typeof parsed !== "object") {
+      globalForTicketEquipments.ticketEquipmentTasksMapCache = {
+        data: {},
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      return {};
+    }
 
     const clean: Record<string, Record<string, TicketEquipmentTask>> = {};
     for (const [ticketId, taskObj] of Object.entries(parsed)) {
@@ -91,6 +144,10 @@ export async function getTicketEquipmentTasksMap(): Promise<
         }
       }
     }
+    globalForTicketEquipments.ticketEquipmentTasksMapCache = {
+      data: clean,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    };
     return clean;
   } catch {
     return {};
@@ -108,6 +165,10 @@ export async function saveTicketEquipmentTasksMap(
       value: JSON.stringify(map),
     },
   });
+  globalForTicketEquipments.ticketEquipmentTasksMapCache = {
+    data: { ...map },
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  };
 }
 
 /**
@@ -118,7 +179,7 @@ export async function setTicketEquipmentTasks(
   tasks: TicketEquipmentTask[],
   validEquipmentIds?: string[]
 ): Promise<Record<string, TicketEquipmentTask>> {
-  const map = await getTicketEquipmentTasksMap();
+  const map = { ...(await getTicketEquipmentTasksMap()) };
   const validSet = validEquipmentIds ? new Set(validEquipmentIds) : null;
 
   const perEquip: Record<string, TicketEquipmentTask> = {};
@@ -163,7 +224,7 @@ export async function setTicketEquipmentIds(ticketId: string, equipmentIds: stri
   const uniqueIds = Array.from(
     new Set(equipmentIds.filter((id) => typeof id === "string" && id.trim().length > 0).map((id) => id.trim()))
   );
-  const map = await getTicketEquipmentsMap();
+  const map = { ...(await getTicketEquipmentsMap()) };
   if (uniqueIds.length === 0) {
     if (map[ticketId]) {
       delete map[ticketId];
@@ -180,16 +241,18 @@ export async function setTicketEquipmentIds(ticketId: string, equipmentIds: stri
  * Xóa ánh xạ thiết bị & công việc từng máy khi xóa phiếu
  */
 export async function removeTicketEquipmentIds(ticketId: string): Promise<void> {
-  const [map, tasksMap] = await Promise.all([
+  const [rawMap, rawTasksMap] = await Promise.all([
     getTicketEquipmentsMap(),
     getTicketEquipmentTasksMap(),
   ]);
   const promises: Promise<void>[] = [];
-  if (map[ticketId]) {
+  if (rawMap[ticketId]) {
+    const map = { ...rawMap };
     delete map[ticketId];
     promises.push(saveTicketEquipmentsMap(map));
   }
-  if (tasksMap[ticketId]) {
+  if (rawTasksMap[ticketId]) {
+    const tasksMap = { ...rawTasksMap };
     delete tasksMap[ticketId];
     promises.push(saveTicketEquipmentTasksMap(tasksMap));
   }
@@ -276,16 +339,32 @@ export async function enrichTicketsWithEquipmentList<
     existingTasksMap ? Promise.resolve(existingTasksMap) : getTicketEquipmentTasksMap(),
   ]);
 
-  // Thu thập toàn bộ equipmentId cần truy vấn chi tiết
-  const allNeededEquipIds = new Set<string>();
+  // Tận dụng thông tin equipment đã select sẵn trong truy vấn ticket chính (tránh query lặp lại cho các phiếu 1 máy)
+  const equipById = new Map<string, Record<string, unknown>>();
   for (const t of tickets) {
-    const ids = getEffectiveEquipmentIds(t, map);
-    for (const eid of ids) {
-      allNeededEquipIds.add(eid);
+    const eq = t.equipment;
+    if (eq && typeof eq === "object" && "id" in eq && "currentCounter" in eq) {
+      const rec = eq as Record<string, unknown>;
+      if (typeof rec.id === "string" && rec.id) {
+        equipById.set(rec.id, rec);
+      }
     }
   }
 
-  if (allNeededEquipIds.size === 0) {
+  // Chỉ thu thập các equipmentId chưa có sẵn trong equipById để query bổ sung (phiếu nhiều máy)
+  const missingEquipIds = new Set<string>();
+  let hasAnyEquipIds = false;
+  for (const t of tickets) {
+    const ids = getEffectiveEquipmentIds(t, map);
+    if (ids.length > 0) hasAnyEquipIds = true;
+    for (const eid of ids) {
+      if (!equipById.has(eid)) {
+        missingEquipIds.add(eid);
+      }
+    }
+  }
+
+  if (!hasAnyEquipIds) {
     return tickets.map((t) => ({
       ...t,
       equipmentIds: [],
@@ -294,22 +373,38 @@ export async function enrichTicketsWithEquipmentList<
     }));
   }
 
-  const equipments = await prisma.equipment.findMany({
-    where: { id: { in: Array.from(allNeededEquipIds) } },
-    include: {
-      branch: { select: { id: true, name: true, address: true } },
-      building: { select: { id: true, name: true, branch: { select: { name: true } } } },
-      department: {
-        include: {
-          building: {
-            include: { branch: true },
+  if (missingEquipIds.size > 0) {
+    const equipments = await prisma.equipment.findMany({
+      where: { id: { in: Array.from(missingEquipIds) } },
+      select: {
+        id: true,
+        serialNumber: true,
+        model: true,
+        brand: true,
+        status: true,
+        currentCounter: true,
+        locationNote: true,
+        branch: { select: { id: true, name: true, address: true } },
+        building: { select: { id: true, name: true, branch: { select: { name: true } } } },
+        department: {
+          select: {
+            id: true,
+            name: true,
+            building: {
+              select: {
+                id: true,
+                name: true,
+                branch: { select: { id: true, name: true } },
+              },
+            },
           },
         },
       },
-    },
-  });
-
-  const equipById = new Map(equipments.map((eq) => [eq.id, eq]));
+    });
+    for (const eq of equipments) {
+      equipById.set(eq.id, eq as unknown as Record<string, unknown>);
+    }
+  }
 
   return tickets.map((t) => {
     const ids = getEffectiveEquipmentIds(t, map);

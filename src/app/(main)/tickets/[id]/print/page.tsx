@@ -1,13 +1,37 @@
 "use client";
 
 import React, { useState, useEffect, use } from "react";
-import Link from "next/link";
 import { toast } from "react-toastify";
-import { TICKET_TYPE_LABELS, TICKET_STATUS_LABELS } from "@/lib/labels";
+import { TICKET_TYPE_LABELS } from "@/lib/labels";
 import { formatLocationPath } from "@/lib/location";
 import { exportElementToPdf } from "@/lib/pdfExport";
 import { CompanyProfile, DEFAULT_COMPANY_PROFILE } from "@/lib/companyProfile";
 import { isValidSignatureDataUrl } from "@/components/SignatureCanvas";
+
+interface PrintEquipmentItem {
+  id: string;
+  code: string | null;
+  serialNumber?: string | null;
+  model: string;
+  brand: string | null;
+  currentCounter: number;
+  locationNote: string | null;
+  taskWorkType?: string;
+  taskNote?: string;
+  taskCounter?: number | null;
+  branch?: { name: string } | null;
+  building?: {
+    name: string;
+    branch?: { name: string };
+  } | null;
+  department?: {
+    name: string;
+    building?: {
+      name: string;
+      branch?: { name: string };
+    };
+  } | null;
+}
 
 interface TicketPrintData {
   id: string;
@@ -32,32 +56,20 @@ interface TicketPrintData {
     contactName: string | null;
     contactPhone: string | null;
   };
-  equipment: {
-    id: string;
-    code: string | null;
-    serialNumber?: string | null;
-    model: string;
-    brand: string | null;
-    currentCounter: number;
-    locationNote: string | null;
-    branch?: { name: string } | null;
-    building?: {
-      name: string;
-      branch?: { name: string };
-    } | null;
-    department?: {
-      name: string;
-      building?: {
-        name: string;
-        branch?: { name: string };
-      };
-    } | null;
-  } | null;
+  equipment: PrintEquipmentItem | null;
+  equipmentList?: PrintEquipmentItem[];
   assignee?: {
     id: string;
     name: string;
     phone: string | null;
   } | null;
+  logs?: {
+    id: string;
+    fromStatus: string | null;
+    toStatus: string;
+    note: string | null;
+    createdAt: string;
+  }[];
   partsUsed: {
     id: string;
     quantity: number;
@@ -77,8 +89,9 @@ interface TicketPrintData {
 }
 
 const fmtDate = (d: string | null | undefined) => {
-  if (!d) return "---";
+  if (!d) return "";
   const dt = new Date(d);
+  if (isNaN(dt.getTime())) return "";
   return dt.toLocaleDateString("vi-VN", {
     day: "2-digit",
     month: "2-digit",
@@ -86,6 +99,14 @@ const fmtDate = (d: string | null | undefined) => {
     hour: "2-digit",
     minute: "2-digit",
   });
+};
+
+const formatEquipmentName = (eq: { brand?: string | null; model: string }) => {
+  const brand = eq.brand?.trim();
+  const model = eq.model?.trim() || "";
+  if (!brand) return model;
+  if (model.toLowerCase().startsWith(brand.toLowerCase())) return model;
+  return `${brand} ${model}`;
 };
 
 function TicketPrintContent({
@@ -98,6 +119,9 @@ function TicketPrintContent({
 
   const [ticket, setTicket] = useState<TicketPrintData | null>(null);
   const [company, setCompany] = useState<CompanyProfile>(DEFAULT_COMPANY_PROFILE);
+  const [workTypeLabels, setWorkTypeLabels] = useState<Record<string, string>>(() => ({
+    ...TICKET_TYPE_LABELS,
+  }));
   const [loading, setLoading] = useState(true);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -106,9 +130,10 @@ function TicketPrintContent({
     async function loadData() {
       setLoading(true);
       try {
-        const [res, compRes] = await Promise.all([
+        const [res, compRes, wtRes] = await Promise.all([
           fetch(`/api/tickets/${id}`),
           fetch("/api/settings/company"),
+          fetch("/api/tickets/work-types"),
         ]);
         if (!res.ok) throw new Error("Không thể tải thông tin phiếu kỹ thuật");
         const data = await res.json();
@@ -117,6 +142,16 @@ function TicketPrintContent({
         if (compRes.ok) {
           const compData = await compRes.json();
           if (compData.profile) setCompany(compData.profile);
+        }
+        if (wtRes.ok) {
+          const wtData = await wtRes.json();
+          if (Array.isArray(wtData.items)) {
+            const nextLabels: Record<string, string> = { ...TICKET_TYPE_LABELS };
+            for (const it of wtData.items) {
+              nextLabels[it.code] = it.label;
+            }
+            setWorkTypeLabels(nextLabels);
+          }
         }
       } catch (err: unknown) {
         setErrorMsg(err instanceof Error ? err.message : "Lỗi tải dữ liệu");
@@ -147,54 +182,89 @@ function TicketPrintContent({
     );
   }
 
-  // Vị trí lắp đặt
+  // Vị trí lắp đặt (không có thì để trống)
   const locPath = ticket.equipment ? formatLocationPath(ticket.equipment) : "";
   const locationDetail = ticket.equipment
-    ? [locPath, ticket.equipment.locationNote].filter(Boolean).join(" - ") || "---"
-    : "Tại địa chỉ khách hàng";
+    ? [locPath, ticket.equipment.locationNote].filter(Boolean).join(" - ")
+    : "";
+
+  // Người liên hệ (không có thì để trống)
+  const contactDisplay = [
+    ticket.customer.contactName?.trim() || "",
+    ticket.customer.contactPhone?.trim() ? `(${ticket.customer.contactPhone.trim()})` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  // Chỉ số Counter chốt (chỉ hiển thị nếu có giá trị > 0, không có thì để trống)
+  const effectiveCounter =
+    ticket.counterAtClose != null && ticket.counterAtClose > 0
+      ? ticket.counterAtClose
+      : ticket.equipment && ticket.equipment.currentCounter > 0
+      ? ticket.equipment.currentCounter
+      : null;
+
+  // Phần KẾT QUẢ NGHIỆM THU TẠI CHỖ lấy từ Ghi chú hoàn thành của phiếu (nếu không có thì để trống)
+  const completedLog = ticket.logs?.find((l) => l.toStatus === "COMPLETED");
+  const rawCompletionNote = completedLog?.note?.trim() || "";
+  const completionNote =
+    rawCompletionNote && !rawCompletionNote.startsWith("Hoàn thành xử lý phiếu.")
+      ? rawCompletionNote
+      : "";
+
+  const isMultiEquipment = Array.isArray(ticket.equipmentList) && ticket.equipmentList.length > 1;
 
   return (
     <div className="bg-light min-vh-100 py-3 print-bg-white">
       {/* Thanh công cụ khi xem trên màn hình (Sẽ ẩn khi in) */}
-      <div className="container no-print mb-3">
-        <div className="card shadow-sm border-0 p-3 bg-white d-flex flex-row justify-content-between align-items-center">
-          <div className="d-flex align-items-center gap-2">
+      <div className="container no-print mb-3 px-2 px-md-3">
+        <div className="card shadow-sm border-0 p-2.5 p-md-3 bg-white d-flex flex-wrap flex-row justify-content-between align-items-center gap-2">
+          <div className="d-flex flex-wrap align-items-center gap-2">
             <button
               type="button"
-              className="btn btn-primary fw-bold d-flex align-items-center gap-2 shadow-sm"
+              className="btn btn-sm btn-primary fw-bold d-flex align-items-center gap-1.5 shadow-sm px-3 py-1.5"
               onClick={() => window.print()}
             >
               <i className="fas fa-print"></i>
-              <span>In Biên Bản (Ctrl + P)</span>
+              <span>In Biên Bản</span>
             </button>
             <button
               type="button"
-              className="btn btn-success fw-bold d-flex align-items-center gap-2 shadow-sm text-white"
+              className="btn btn-sm btn-success fw-bold d-flex align-items-center gap-1.5 shadow-sm text-white px-3 py-1.5"
               disabled={downloadingPdf}
               onClick={async () => {
                 setDownloadingPdf(true);
                 try {
                   await exportElementToPdf("ticket-print-content", `Bien_ban_${ticket.code}.pdf`);
-                  toast.success("Tải file PDF thành công!");
-                } catch {
-                  toast.error("Không thể tạo file PDF");
+                  toast.success("Xuất file PDF thành công!");
+                } catch (err: unknown) {
+                  console.error("[Print PDF Error]:", err);
+                  toast.error(
+                    "Trình duyệt không hỗ trợ tải PDF trực tiếp. Vui lòng bấm 'In Biên Bản' → chọn 'Lưu thành PDF'."
+                  );
                 } finally {
                   setDownloadingPdf(false);
                 }
               }}
             >
               <i className={`fas ${downloadingPdf ? "fa-spinner fa-spin" : "fa-file-pdf"}`}></i>
-              <span>{downloadingPdf ? "Đang tạo PDF..." : "Tải file PDF"}</span>
+              <span>{downloadingPdf ? "Đang tạo PDF..." : "Tải / Chia sẻ PDF"}</span>
             </button>
             <span className="text-muted small ms-2 d-none d-md-inline">
               Khổ giấy: <strong>A4</strong>, Tỷ lệ: <strong>Mặc định (100%)</strong>
             </span>
           </div>
-          <div className="d-flex gap-2">
+          <div className="d-flex gap-2 ms-auto">
             <button
               type="button"
               className="btn btn-outline-secondary btn-sm"
-              onClick={() => window.close()}
+              onClick={() => {
+                if (window.history.length > 1) {
+                  window.history.back();
+                } else {
+                  window.close();
+                }
+              }}
             >
               <i className="fas fa-times me-1"></i> Đóng
             </button>
@@ -203,7 +273,7 @@ function TicketPrintContent({
       </div>
 
       {/* TỜ IN KHỔ A4 CHUẨN */}
-      <div id="ticket-print-content" className="a4-document-container mx-auto bg-white p-5 shadow rounded border">
+      <div id="ticket-print-content" className="a4-document-container mx-auto bg-white p-3 p-md-5 shadow rounded border">
         {/* Header Công ty & Tiêu đề */}
         <div className="row border-bottom pb-3 mb-4 align-items-start">
           <div className="col-7">
@@ -216,14 +286,20 @@ function TicketPrintContent({
               </div>
             </div>
             <div className="small text-muted" style={{ fontSize: "11px" }}>
-              <div>Địa chỉ: {company.address}</div>
-              <div>Hotline Kỹ thuật: {company.hotline} | Email: {company.email}</div>
+              {company.address && <div>Địa chỉ: {company.address}</div>}
+              {(company.hotline || company.email) && (
+                <div>
+                  {company.hotline ? `Hotline Kỹ thuật: ${company.hotline}` : ""}
+                  {company.hotline && company.email ? " | " : ""}
+                  {company.email ? `Email: ${company.email}` : ""}
+                </div>
+              )}
             </div>
           </div>
           <div className="col-5 text-end">
             <div className="fw-bold font-monospace text-primary fs-5 mb-0">{ticket.code}</div>
             <div className="small text-muted" style={{ fontSize: "11px" }}>
-              Loại phiếu: <strong>{TICKET_TYPE_LABELS[ticket.type] || ticket.type}</strong>
+              Loại phiếu: <strong>{workTypeLabels[ticket.type] || ticket.type}</strong>
             </div>
             <div className="small text-muted" style={{ fontSize: "11px" }}>
               Ngày tạo: {fmtDate(ticket.createdAt)}
@@ -234,7 +310,7 @@ function TicketPrintContent({
         {/* Tiêu đề chính */}
         <div className="text-center my-4">
           <h4 className="fw-bold text-uppercase mb-1" style={{ letterSpacing: "1px" }}>
-            BIÊN BẢN NGHIỆM THU KỸ THUẬT & BÀN GIAO
+            BIÊN BẢN NGHIỆM THU KỸ THUẬT &amp; BÀN GIAO
           </h4>
           <div className="text-muted small fst-italic">
             (Kèm theo Phiếu kỹ thuật số: {ticket.code})
@@ -245,7 +321,7 @@ function TicketPrintContent({
         <div className="section-block mb-4">
           <div className="section-title fw-bold text-uppercase border-bottom pb-1 mb-2 d-flex align-items-center gap-2" style={{ fontSize: "13px" }}>
             <span className="badge bg-dark rounded-pill">I</span>
-            <span>THÔNG TIN KHÁCH HÀNG & THIẾT BỊ VĂN PHÒNG</span>
+            <span>THÔNG TIN KHÁCH HÀNG &amp; THIẾT BỊ VĂN PHÒNG</span>
           </div>
           <div className="row g-2 small">
             <div className="col-6">
@@ -253,19 +329,19 @@ function TicketPrintContent({
                 <tbody>
                   <tr>
                     <td className="text-muted text-nowrap" style={{ width: "120px" }}>Đơn vị sử dụng:</td>
-                    <td className="fw-bold">{ticket.customer.name}</td>
+                    <td className="fw-bold">{ticket.customer.name || ""}</td>
                   </tr>
                   <tr>
                     <td className="text-muted">Địa chỉ:</td>
-                    <td>{ticket.customer.address}</td>
+                    <td>{ticket.customer.address || ""}</td>
                   </tr>
                   <tr>
                     <td className="text-muted">Người liên hệ:</td>
-                    <td>{ticket.customer.contactName || "Phòng Hành chính / IT"} {ticket.customer.contactPhone ? `(${ticket.customer.contactPhone})` : ""}</td>
+                    <td>{contactDisplay}</td>
                   </tr>
                   <tr>
                     <td className="text-muted">Vị trí đặt máy:</td>
-                    <td>{locationDetail || "Tại văn phòng"}</td>
+                    <td>{locationDetail}</td>
                   </tr>
                 </tbody>
               </table>
@@ -274,24 +350,31 @@ function TicketPrintContent({
             <div className="col-6">
               <table className="table table-sm table-borderless mb-0">
                 <tbody>
-                  {ticket.equipment ? (
+                  {isMultiEquipment ? (
+                    <tr>
+                      <td className="text-muted text-nowrap" style={{ width: "130px" }}>Phân loại phiếu:</td>
+                      <td className="fw-bold text-dark">
+                        Phiếu máy ({ticket.equipmentList!.length} thiết bị)
+                      </td>
+                    </tr>
+                  ) : ticket.equipment ? (
                     <>
                       <tr>
                         <td className="text-muted text-nowrap" style={{ width: "130px" }}>Dòng máy (Model):</td>
-                        <td className="fw-bold text-dark">{ticket.equipment.brand ? `${ticket.equipment.brand} ` : ""}{ticket.equipment.model}</td>
+                        <td className="fw-bold text-dark">{formatEquipmentName(ticket.equipment)}</td>
                       </tr>
                       <tr>
                         <td className="text-muted">Số Serial (SN):</td>
-                        <td className="font-monospace fw-bold">{ticket.equipment.serialNumber || "---"}</td>
+                        <td className="font-monospace fw-bold">{ticket.equipment.serialNumber || ""}</td>
                       </tr>
                       <tr>
                         <td className="text-muted">Mã quản lý máy:</td>
-                        <td>{ticket.equipment.code || "---"}</td>
+                        <td>{ticket.equipment.code || ""}</td>
                       </tr>
                       <tr>
                         <td className="text-muted">Chỉ số Counter chốt:</td>
                         <td className="fw-bold text-primary">
-                          {ticket.counterAtClose ? ticket.counterAtClose.toLocaleString("vi-VN") : ticket.equipment.currentCounter.toLocaleString("vi-VN")} bản in
+                          {effectiveCounter !== null ? `${effectiveCounter.toLocaleString("vi-VN")} bản in` : ""}
                         </td>
                       </tr>
                     </>
@@ -303,11 +386,15 @@ function TicketPrintContent({
                       </tr>
                       <tr>
                         <td className="text-muted">Thiết bị:</td>
-                        <td className="text-muted fst-italic">Phiếu không kèm thiết bị</td>
+                        <td></td>
                       </tr>
                       <tr>
-                        <td className="text-muted">Chỉ số Counter:</td>
-                        <td className="text-muted">Không áp dụng</td>
+                        <td className="text-muted">Số Serial (SN):</td>
+                        <td></td>
+                      </tr>
+                      <tr>
+                        <td className="text-muted">Chỉ số Counter chốt:</td>
+                        <td></td>
                       </tr>
                     </>
                   )}
@@ -315,26 +402,69 @@ function TicketPrintContent({
               </table>
             </div>
           </div>
+
+          {/* Nếu là phiếu nhiều máy: in bảng danh sách thiết bị rõ ràng */}
+          {isMultiEquipment && (
+            <div className="mt-2">
+              <table className="table table-sm table-bordered small mb-0">
+                <thead className="table-light">
+                  <tr className="text-center">
+                    <th style={{ width: "36px" }}>STT</th>
+                    <th>Thiết bị (Model)</th>
+                    <th style={{ width: "130px" }}>Số Serial (SN)</th>
+                    <th style={{ width: "115px" }}>Loại công việc</th>
+                    <th>Nội dung riêng</th>
+                    <th style={{ width: "90px" }}>Counter</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {ticket.equipmentList!.map((eq, idx) => {
+                    const wt = eq.taskWorkType || ticket.type;
+                    const eqCounter =
+                      eq.taskCounter != null && eq.taskCounter > 0
+                        ? eq.taskCounter
+                        : eq.currentCounter > 0
+                        ? eq.currentCounter
+                        : null;
+                    return (
+                      <tr key={eq.id}>
+                        <td className="text-center">{idx + 1}</td>
+                        <td className="fw-semibold">{formatEquipmentName(eq)}</td>
+                        <td className="font-monospace text-center">{eq.serialNumber || ""}</td>
+                        <td className="text-center">{workTypeLabels[wt] || wt}</td>
+                        <td>{eq.taskNote || ""}</td>
+                        <td className="text-end font-monospace">
+                          {eqCounter !== null ? eqCounter.toLocaleString("vi-VN") : ""}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         {/* Khối II: Nội dung công việc thực hiện */}
         <div className="section-block mb-4">
           <div className="section-title fw-bold text-uppercase border-bottom pb-1 mb-2 d-flex align-items-center gap-2" style={{ fontSize: "13px" }}>
             <span className="badge bg-dark rounded-pill">II</span>
-            <span>NỘI DUNG YÊU CẦU & KẾT QUẢ XỬ LÝ KỸ THUẬT</span>
+            <span>NỘI DUNG YÊU CẦU &amp; KẾT QUẢ XỬ LÝ KỸ THUẬT</span>
           </div>
           <div className="border rounded p-3 bg-light small mb-2">
             <div className="mb-2">
               <span className="text-muted fw-semibold">1. Hiện tượng / Yêu cầu ban đầu:</span>
-              <div className="ms-3 mt-1 fw-medium text-dark">{ticket.description}</div>
+              <div className="ms-3 mt-1 fw-medium text-dark" style={{ whiteSpace: "pre-wrap", minHeight: "20px" }}>
+                {ticket.description || ""}
+              </div>
             </div>
             <div>
-              <span className="text-muted fw-semibold">2. Kết quả khảo sát & Biện pháp khắc phục của Kỹ thuật viên:</span>
-              <div className="ms-3 mt-1 text-dark">
-                {ticket.diagnosis ? (
-                  <span className="fw-medium">{ticket.diagnosis}</span>
+              <span className="text-muted fw-semibold">2. Kết quả khảo sát &amp; Biện pháp khắc phục của Kỹ thuật viên:</span>
+              <div className="ms-3 mt-1 text-dark" style={{ whiteSpace: "pre-wrap", minHeight: "24px" }}>
+                {ticket.diagnosis?.trim() ? (
+                  <span className="fw-medium">{ticket.diagnosis.trim()}</span>
                 ) : (
-                  <span className="fst-italic text-muted">Đã tiến hành vệ sinh dàn gương, bảo dưỡng khay nạp giấy, kiểm tra hộp mực và chạy thử bản in mẫu đạt tiêu chuẩn chất lượng.</span>
+                  ""
                 )}
               </div>
             </div>
@@ -345,7 +475,7 @@ function TicketPrintContent({
         <div className="section-block mb-4">
           <div className="section-title fw-bold text-uppercase border-bottom pb-1 mb-2 d-flex align-items-center gap-2" style={{ fontSize: "13px" }}>
             <span className="badge bg-dark rounded-pill">III</span>
-            <span>DANH MỤC LINH KIỆN & VẬT TƯ THAY THẾ</span>
+            <span>DANH MỤC LINH KIỆN &amp; VẬT TƯ THAY THẾ</span>
           </div>
           {ticket.partsUsed.length > 0 ? (
             <table className="table table-sm table-bordered small mb-0">
@@ -379,22 +509,21 @@ function TicketPrintContent({
               </tbody>
             </table>
           ) : (
-            <div className="border rounded p-2 text-center text-muted small fst-italic bg-light">
-              Không phát sinh thay thế linh kiện trong ca dịch vụ này (Đã bảo trì, vệ sinh và hiệu chỉnh).
-            </div>
+            <div className="border rounded p-2 bg-light small" style={{ minHeight: "36px" }}></div>
           )}
         </div>
 
-        {/* Khối IV: Kết luận Nghiệm thu */}
+        {/* Khối IV: Kết quả nghiệm thu tại chỗ (Ghi chú hoàn thành) */}
         <div className="section-block mb-4 small">
           <div className="section-title fw-bold text-uppercase border-bottom pb-1 mb-2 d-flex align-items-center gap-2" style={{ fontSize: "13px" }}>
             <span className="badge bg-dark rounded-pill">IV</span>
             <span>KẾT QUẢ NGHIỆM THU TẠI CHỖ</span>
           </div>
-          <div className="d-flex flex-column gap-1 ms-2">
-            <div>☑ Máy đã được khắc phục hoàn toàn sự cố, vận hành êm ái, kéo giấy trơn tru.</div>
-            <div>☑ Chất lượng bản in/photo rõ nét, không bị đen, sọc mờ hoặc lem mực.</div>
-            <div>☑ Khách hàng đã kiểm tra thực tế và đồng ý nghiệm thu đưa máy vào hoạt động bình thường.</div>
+          <div
+            className="border rounded p-3 bg-light text-dark"
+            style={{ whiteSpace: "pre-wrap", minHeight: "52px" }}
+          >
+            {completionNote}
           </div>
         </div>
 
@@ -409,7 +538,7 @@ function TicketPrintContent({
               <div className="text-muted small fst-italic mb-5">(Ký và ghi rõ họ tên)</div>
               <div className="mt-4 pt-4">
                 <div className="fw-bold text-dark fs-6">
-                  {ticket.assignee?.name || "Kỹ thuật viên OfficeOps"}
+                  {ticket.assignee?.name || ""}
                 </div>
                 {ticket.assignee?.phone && (
                   <div className="text-muted small">SĐT: {ticket.assignee.phone}</div>
@@ -428,10 +557,11 @@ function TicketPrintContent({
               {ticket.customerSignature && isValidSignatureDataUrl(ticket.customerSignature) ? (
                 <div className="my-2 d-flex flex-column align-items-center">
                   <div className="border rounded bg-white p-1 shadow-sm d-inline-block">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={ticket.customerSignature}
                       alt="Chữ ký khách hàng"
-                      style={{ maxHeight: 75, maxWidth: 200, objectFit: "contain" }}
+                      style={{ maxHeight: 85, maxWidth: 220, objectFit: "contain" }}
                     />
                   </div>
                   <div className="badge bg-success-subtle text-success small mt-1">
@@ -446,11 +576,13 @@ function TicketPrintContent({
 
               <div className="mt-3">
                 <div className="fw-bold text-dark">
-                  {ticket.customer.contactName || ticket.customer.name}
+                  {ticket.customer.contactName || ticket.customer.name || ""}
                 </div>
-                <div className="text-muted small">
-                  Thời gian: {fmtDate(ticket.resolvedAt || ticket.createdAt)}
-                </div>
+                {ticket.resolvedAt && (
+                  <div className="text-muted small">
+                    Thời gian: {fmtDate(ticket.resolvedAt)}
+                  </div>
+                )}
               </div>
             </div>
           </div>

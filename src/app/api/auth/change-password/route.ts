@@ -2,7 +2,13 @@ import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
-import { getSession } from "@/lib/auth";
+import { getSession, invalidateUserAuthCache } from "@/lib/auth";
+import {
+  buildSessionCookieOptions,
+  createSessionToken,
+  SESSION_COOKIE,
+} from "@/lib/session";
+import type { Role } from "@/lib/rbac";
 import { withErrors, HttpError, parseBody } from "@/lib/http";
 
 const changePasswordSchema = z
@@ -68,8 +74,35 @@ export const POST = withErrors(async (req: Request) => {
     }),
   ]);
 
-  return NextResponse.json({
-    success: true,
-    message: "Đổi mật khẩu thành công. Mật khẩu mới đã được cập nhật.",
+  // Xóa cache auth để vô hiệu hóa toàn bộ token cũ trên các thiết bị khác,
+  // đồng thời cấp token mới cho trình duyệt hiện tại.
+  invalidateUserAuthCache(user.id);
+  const { token: newToken, session: newSessionMeta } = await createSessionToken({
+    userId: user.id,
+    role: user.role as Role,
+    name: user.name,
+    passwordHash: hashedPassword,
+    rememberMe: session.rm,
   });
+
+  const res = NextResponse.json(
+    {
+      success: true,
+      message: "Đổi mật khẩu thành công. Các phiên đăng nhập trên thiết bị khác đã được đặt lại.",
+      session: newSessionMeta,
+    },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+
+  res.cookies.set(
+    SESSION_COOKIE,
+    newToken,
+    buildSessionCookieOptions({
+      rememberMe: session.rm,
+      expiresAt: new Date(newSessionMeta.expiresAt),
+      request: req,
+    }),
+  );
+
+  return res;
 });

@@ -2,6 +2,7 @@
 
 import React, { useState } from 'react';
 import { ModalShell } from '@/components/ModalShell';
+import { getClientAuthMeta, saveClientAuthMeta } from '@/lib/clientAuth';
 import { KeyRound, Eye, EyeOff, CheckCircle2, XCircle, AlertCircle } from 'lucide-react';
 import { toast } from 'react-toastify';
 
@@ -68,6 +69,18 @@ export function ChangePasswordModal({ isOpen, onClose, onSuccess }: ChangePasswo
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Đổi mật khẩu thất bại. Vui lòng kiểm tra lại.');
+      }
+
+      if (data?.session?.expiresAt) {
+        const currentMeta = getClientAuthMeta();
+        if (currentMeta) {
+          saveClientAuthMeta({
+            ...currentMeta,
+            issuedAt: data.session.issuedAt || currentMeta.issuedAt,
+            expiresAt: data.session.expiresAt,
+            rememberMe: data.session.rememberMe !== false,
+          });
+        }
       }
 
       toast.success(data.message || 'Đổi mật khẩu thành công!');

@@ -4,7 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getSession, requirePermission, audit } from "@/lib/auth";
 import { checkUserPermission } from "@/lib/rbacService";
 import { maskCustomerPhones } from "@/lib/maskUtils";
-import { parseBody, withErrors, HttpError } from "@/lib/http";
+import { normalizeVietnameseSearch, parseBody, withErrors, HttpError } from "@/lib/http";
 import { getSlaSettings, computeSlaDueAt } from "@/lib/slaSettings";
 import {
   getTicketCustomTypesMap,
@@ -64,21 +64,26 @@ export const GET = withErrors(async (req: Request) => {
   const q = sp.get("q")?.trim();
   const paginated = sp.get("paginated") === "1" || sp.get("paginated") === "true";
   const page = Math.max(1, parseInt(sp.get("page") || "1", 10) || 1);
-  const pageSize = Math.min(100, Math.max(1, parseInt(sp.get("pageSize") || "30", 10) || 30));
+  const pageSize = Math.min(200, Math.max(1, parseInt(sp.get("pageSize") || "30", 10) || 30));
+  const includeStatsParam = sp.get("includeStats");
+  const shouldComputeStats =
+    includeStatsParam === null
+      ? page === 1
+      : includeStatsParam !== "0" && includeStatsParam !== "false";
 
   // Kỹ thuật viên (FIELD_TECH) chỉ được xem các phiếu do mình được phân công trừ khi có quyền điều phối
-  const canDispatch =
-    (await checkUserPermission(session.userId, session.role, "ticket:assign")) ||
-    (await checkUserPermission(session.userId, session.role, "ticket:dispatch-map"));
+  const [canAssignPerm, canDispatchMapPerm, customTypeMap, equipMap, tasksMap, canViewPhone] =
+    await Promise.all([
+      checkUserPermission(session.userId, session.role, "ticket:assign"),
+      checkUserPermission(session.userId, session.role, "ticket:dispatch-map"),
+      getTicketCustomTypesMap(),
+      getTicketEquipmentsMap(),
+      getTicketEquipmentTasksMap(),
+      checkUserPermission(session.userId, session.role, "customer:view-phone"),
+    ]);
+  const canDispatch = canAssignPerm || canDispatchMapPerm;
   const isFieldTech = session.role === "FIELD_TECH" && !canDispatch;
   const effectiveAssigneeId = isFieldTech ? session.userId : assigneeId;
-
-  const [customTypeMap, equipMap, tasksMap, canViewPhone] = await Promise.all([
-    getTicketCustomTypesMap(),
-    getTicketEquipmentsMap(),
-    getTicketEquipmentTasksMap(),
-    checkUserPermission(session.userId, session.role, "customer:view-phone"),
-  ]);
 
   const mappedTicketIdsForEquip = equipmentId
     ? findMappedTicketIdsForEquipment(equipmentId, equipMap)
@@ -149,7 +154,7 @@ export const GET = withErrors(async (req: Request) => {
     ...(customerId ? { customerId } : {}),
   };
 
-  const where: Prisma.TicketWhereInput = {
+  const baseWhere: Prisma.TicketWhereInput = {
     ...scopeWhere,
     ...(priority ? { priority } : {}),
     ...(equipmentId
@@ -162,19 +167,42 @@ export const GET = withErrors(async (req: Request) => {
           ],
         }
       : {}),
-    ...(q
-      ? {
-          OR: [
-            { code: { contains: q, mode: "insensitive" } },
-            { description: { contains: q, mode: "insensitive" } },
-            { customer: { name: { contains: q, mode: "insensitive" } } },
-            { equipment: { serialNumber: { contains: q, mode: "insensitive" } } },
-            { equipment: { model: { contains: q, mode: "insensitive" } } },
-          ],
-        }
-      : {}),
     ...(andConditions.length > 0 ? { AND: andConditions } : {}),
   };
+
+  let where: Prisma.TicketWhereInput = baseWhere;
+  if (q) {
+    const normalizedQ = normalizeVietnameseSearch(q);
+    if (normalizedQ) {
+      const candidates = await prisma.ticket.findMany({
+        where: baseWhere,
+        select: {
+          id: true,
+          code: true,
+          description: true,
+          customer: { select: { name: true, code: true } },
+          equipment: { select: { serialNumber: true, model: true, code: true } },
+        },
+      });
+      const matchedIds = candidates
+        .filter((t) => {
+          const fields = [
+            t.code,
+            t.description,
+            t.customer?.name,
+            t.customer?.code,
+            t.equipment?.serialNumber,
+            t.equipment?.model,
+            t.equipment?.code,
+          ];
+          return fields.some((f) => normalizeVietnameseSearch(f).includes(normalizedQ));
+        })
+        .map((t) => t.id);
+      where = {
+        AND: [baseWhere, { id: { in: matchedIds } }],
+      };
+    }
+  }
 
   const sanitizeSignature = (sig?: string | null) => {
     if (!sig) return null;
@@ -237,9 +265,15 @@ export const GET = withErrors(async (req: Request) => {
               },
               building: { select: { id: true, name: true, branch: { select: { name: true } } } },
               department: {
-                include: {
+                select: {
+                  id: true,
+                  name: true,
                   building: {
-                    include: { branch: true },
+                    select: {
+                      id: true,
+                      name: true,
+                      branch: { select: { id: true, name: true } },
+                    },
                   },
                 },
               },
@@ -247,34 +281,28 @@ export const GET = withErrors(async (req: Request) => {
           },
           assignee: { select: { id: true, name: true, phone: true, region: true, skills: true } },
           creator: { select: { id: true, name: true } },
-          _count: { select: { stockIssues: true, logs: true, partsUsed: true, attachments: true } },
         },
         orderBy: [{ createdAt: "desc" }],
         skip: (page - 1) * pageSize,
         take: pageSize,
       }),
-      prisma.ticket.groupBy({
-        by: ["status"],
-        where: scopeWhere,
-        _count: { _all: true },
-      }),
-      prisma.ticket.count({
-        where: {
-          ...scopeWhere,
-          status: { notIn: ["COMPLETED", "CANCELLED"] },
-          priority: { in: ["URGENT", "HIGH"] },
-        },
-      }),
+      shouldComputeStats
+        ? prisma.ticket.groupBy({
+            by: ["status"],
+            where: scopeWhere,
+            _count: { _all: true },
+          })
+        : Promise.resolve(null),
+      shouldComputeStats
+        ? prisma.ticket.count({
+            where: {
+              ...scopeWhere,
+              status: { notIn: ["COMPLETED", "CANCELLED"] },
+              priority: { in: ["URGENT", "HIGH"] },
+            },
+          })
+        : Promise.resolve(null),
     ]);
-
-    const countByStatus = new Map(statusGroups.map((g) => [g.status, g._count._all]));
-    const statsTotal = statusGroups.reduce((acc, g) => acc + g._count._all, 0);
-    const statsPending = countByStatus.get("PENDING") || 0;
-    const statsAssigned = countByStatus.get("ASSIGNED") || 0;
-    const statsInProgressOnly = countByStatus.get("IN_PROGRESS") || 0;
-    const statsWaitingParts = countByStatus.get("WAITING_PARTS") || 0;
-    const statsCompleted = countByStatus.get("COMPLETED") || 0;
-    const statsCancelled = countByStatus.get("CANCELLED") || 0;
 
     const baseItems = tickets.map((t) => ({
       ...t,
@@ -285,13 +313,30 @@ export const GET = withErrors(async (req: Request) => {
 
     const enrichedItems = await enrichTicketsWithEquipmentList(baseItems, equipMap, tasksMap);
 
-    return NextResponse.json({
-      items: enrichedItems,
-      total,
-      page,
-      pageSize,
-      hasMore: page * pageSize < total,
-      stats: {
+    let statsPayload:
+      | {
+          total: number;
+          pending: number;
+          inProgress: number;
+          techInProgress: number;
+          waitingParts: number;
+          completed: number;
+          active: number;
+          urgent: number;
+        }
+      | undefined;
+
+    if (shouldComputeStats && statusGroups !== null && urgentCount !== null) {
+      const countByStatus = new Map(statusGroups.map((g) => [g.status, g._count._all]));
+      const statsTotal = statusGroups.reduce((acc, g) => acc + g._count._all, 0);
+      const statsPending = countByStatus.get("PENDING") || 0;
+      const statsAssigned = countByStatus.get("ASSIGNED") || 0;
+      const statsInProgressOnly = countByStatus.get("IN_PROGRESS") || 0;
+      const statsWaitingParts = countByStatus.get("WAITING_PARTS") || 0;
+      const statsCompleted = countByStatus.get("COMPLETED") || 0;
+      const statsCancelled = countByStatus.get("CANCELLED") || 0;
+
+      statsPayload = {
         total: statsTotal,
         pending: statsPending,
         inProgress: statsAssigned + statsInProgressOnly,
@@ -300,7 +345,16 @@ export const GET = withErrors(async (req: Request) => {
         completed: statsCompleted,
         active: statsTotal - statsCompleted - statsCancelled,
         urgent: urgentCount,
-      },
+      };
+    }
+
+    return NextResponse.json({
+      items: enrichedItems,
+      total,
+      page,
+      pageSize,
+      hasMore: page * pageSize < total,
+      ...(statsPayload ? { stats: statsPayload } : {}),
     });
   }
 

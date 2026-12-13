@@ -1789,26 +1789,6 @@ a {
   cursor: not-allowed;
 }
 
-.login-accounts-info {
-  margin-top: 1.5rem;
-}
-
-.login-accounts-info .alert {
-  border-radius: 10px;
-  border: none;
-  background: #f8f9fa;
-  font-size: 0.875rem;
-}
-
-.login-accounts-info .alert strong {
-  color: #495057;
-}
-
-.login-accounts-info .alert small {
-  color: #6c757d;
-  line-height: 1.6;
-}
-
 /* Responsive adjustments for Login - Full screen on Mobile */
 @media (max-width: 768px) {
   .login-page-wrapper {
@@ -1923,14 +1903,6 @@ a {
     padding: 0.85rem 1.5rem !important;
     font-size: 1rem !important;
     font-weight: 700 !important;
-  }
-
-  .login-accounts-info {
-    margin-top: 1.75rem !important;
-  }
-
-  .login-accounts-info .alert {
-    border-radius: 10px !important;
   }
 }
 

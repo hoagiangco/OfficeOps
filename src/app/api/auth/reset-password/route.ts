@@ -3,6 +3,7 @@ import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import { invalidateUserAuthCache } from "@/lib/auth";
 import { withErrors, HttpError, parseBody } from "@/lib/http";
 
 const resetPasswordSchema = z
@@ -87,6 +88,9 @@ export const POST = withErrors(async (req: Request) => {
       },
     }),
   ]);
+
+  // Vô hiệu hóa toàn bộ token cũ trên mọi trình duyệt sau khi đặt lại mật khẩu
+  invalidateUserAuthCache(user.id);
 
   return NextResponse.json({
     success: true,

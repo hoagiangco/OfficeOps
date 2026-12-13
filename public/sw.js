@@ -1,7 +1,7 @@
 // Service Worker for OfficeOps Mobile PWA
 // Scope: /
 
-const CACHE_NAME = "officeops-shell-v3";
+const CACHE_NAME = "officeops-shell-v4";
 const OFFLINE_FALLBACK_URL = "/offline.html";
 
 const PRECACHE_ASSETS = [

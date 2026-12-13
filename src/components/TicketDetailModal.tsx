@@ -195,7 +195,7 @@ export function TicketDetailModal({
         .catch(() => null);
     }
     if (techList.length === 0) {
-      fetch("/api/dispatch/technicians")
+      fetch("/api/dispatch/technicians?minimal=1")
         .then((r) => (r.ok ? r.json() : []))
         .then((techs) => Array.isArray(techs) && setTechList(techs))
         .catch(() => null);

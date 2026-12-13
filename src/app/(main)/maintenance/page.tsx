@@ -6,6 +6,7 @@ import { toast } from "react-toastify";
 import { ModalShell } from "@/components/ModalShell";
 import { Loading } from "@/components/Loading";
 import { exportToCsv } from "@/lib/csv";
+import { includesVietnamese } from "@/lib/vietnamese";
 
 interface MaintenanceScheduleItem {
   id: string;
@@ -123,12 +124,11 @@ export default function MaintenancePage() {
       if (dueFilter === "OVERDUE" && !s.isOverdue) return false;
       if (dueFilter === "DUE_SOON" && !s.isDueSoon) return false;
       if (q.trim()) {
-        const kw = q.trim().toLowerCase();
         const match =
-          (s.equipment.serialNumber ? s.equipment.serialNumber.toLowerCase().includes(kw) : false) ||
-          s.equipment.model.toLowerCase().includes(kw) ||
-          (s.equipment.customer?.name || "").toLowerCase().includes(kw) ||
-          (s.contract?.code || "").toLowerCase().includes(kw);
+          includesVietnamese(s.equipment.serialNumber, q) ||
+          includesVietnamese(s.equipment.model, q) ||
+          includesVietnamese(s.equipment.customer?.name, q) ||
+          includesVietnamese(s.contract?.code, q);
         if (!match) return false;
       }
       return true;

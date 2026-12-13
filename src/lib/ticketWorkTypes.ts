@@ -25,6 +25,12 @@ export const DEFAULT_TICKET_WORK_TYPES: TicketWorkTypeItem[] = [
 
 const SETTING_KEY_WORK_TYPES = "TICKET_WORK_TYPES";
 const SETTING_KEY_CUSTOM_TYPE_MAP = "TICKET_CUSTOM_TYPES_MAP";
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+const globalForTicketWorkTypes = globalThis as unknown as {
+  ticketWorkTypesCache?: { data: TicketWorkTypeItem[]; expiresAt: number } | null;
+  ticketCustomTypesMapCache?: { data: Record<string, string>; expiresAt: number } | null;
+};
 
 export function isSystemTicketType(type: string): type is TicketType {
   return (SYSTEM_TICKET_TYPES as readonly string[]).includes(type);
@@ -34,16 +40,30 @@ export function isSystemTicketType(type: string): type is TicketType {
  * Lấy danh sách Loại công việc của Phiếu kỹ thuật
  */
 export async function getTicketWorkTypes(): Promise<TicketWorkTypeItem[]> {
+  const now = Date.now();
+  const cached = globalForTicketWorkTypes.ticketWorkTypesCache;
+  if (cached && now < cached.expiresAt) {
+    return [...cached.data];
+  }
+
   try {
     const record = await prisma.systemSetting.findUnique({
       where: { key: SETTING_KEY_WORK_TYPES },
     });
     if (!record || !record.value) {
-      return DEFAULT_TICKET_WORK_TYPES;
+      globalForTicketWorkTypes.ticketWorkTypesCache = {
+        data: DEFAULT_TICKET_WORK_TYPES,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      return [...DEFAULT_TICKET_WORK_TYPES];
     }
     const parsed = JSON.parse(record.value);
     if (!Array.isArray(parsed) || parsed.length === 0) {
-      return DEFAULT_TICKET_WORK_TYPES;
+      globalForTicketWorkTypes.ticketWorkTypesCache = {
+        data: DEFAULT_TICKET_WORK_TYPES,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      return [...DEFAULT_TICKET_WORK_TYPES];
     }
 
     // Đảm bảo luôn có đủ 5 loại mặc định gốc (giữ nguyên tên đã sửa nếu có)
@@ -74,10 +94,14 @@ export async function getTicketWorkTypes(): Promise<TicketWorkTypeItem[]> {
       result.push(custom);
     }
 
-    return result;
+    globalForTicketWorkTypes.ticketWorkTypesCache = {
+      data: result,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    };
+    return [...result];
   } catch (err) {
     console.error("[getTicketWorkTypes] Lỗi đọc cấu hình loại công việc:", err);
-    return DEFAULT_TICKET_WORK_TYPES;
+    return [...DEFAULT_TICKET_WORK_TYPES];
   }
 }
 
@@ -93,6 +117,10 @@ export async function saveTicketWorkTypes(items: TicketWorkTypeItem[]): Promise<
       value: JSON.stringify(items),
     },
   });
+  globalForTicketWorkTypes.ticketWorkTypesCache = {
+    data: [...items],
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  };
   return items;
 }
 
@@ -100,13 +128,30 @@ export async function saveTicketWorkTypes(items: TicketWorkTypeItem[]): Promise<
  * Lấy bảng ánh xạ ticketId -> customWorkTypeCode (dành cho các loại công việc thêm mới ngoài 5 enum gốc)
  */
 export async function getTicketCustomTypesMap(): Promise<Record<string, string>> {
+  const now = Date.now();
+  const cached = globalForTicketWorkTypes.ticketCustomTypesMapCache;
+  if (cached && now < cached.expiresAt) {
+    return cached.data;
+  }
+
   try {
     const record = await prisma.systemSetting.findUnique({
       where: { key: SETTING_KEY_CUSTOM_TYPE_MAP },
     });
-    if (!record || !record.value) return {};
+    if (!record || !record.value) {
+      globalForTicketWorkTypes.ticketCustomTypesMapCache = {
+        data: {},
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      };
+      return {};
+    }
     const parsed = JSON.parse(record.value);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    const clean = parsed && typeof parsed === "object" ? (parsed as Record<string, string>) : {};
+    globalForTicketWorkTypes.ticketCustomTypesMapCache = {
+      data: clean,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    };
+    return clean;
   } catch {
     return {};
   }
@@ -124,6 +169,10 @@ export async function saveTicketCustomTypesMap(map: Record<string, string>): Pro
       value: JSON.stringify(map),
     },
   });
+  globalForTicketWorkTypes.ticketCustomTypesMapCache = {
+    data: { ...map },
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  };
 }
 
 /**
@@ -131,7 +180,7 @@ export async function saveTicketCustomTypesMap(map: Record<string, string>): Pro
  */
 export async function setTicketCustomTypeForTicket(ticketId: string, requestedType: string): Promise<void> {
   const trimmed = requestedType.trim();
-  const map = await getTicketCustomTypesMap();
+  const map = { ...(await getTicketCustomTypesMap()) };
   if (isSystemTicketType(trimmed)) {
     if (map[ticketId]) {
       delete map[ticketId];

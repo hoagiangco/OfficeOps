@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth";
-import { pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
+import { normalizeVietnameseSearch, pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
 
 const contractSchema = z
   .object({
@@ -24,10 +24,31 @@ export const GET = withErrors(async (req: Request) => {
   if (s instanceof NextResponse) return s;
   const { page, pageSize, q } = parseQuery(req, pagingSchema.extend({ customerId: z.string().optional() }));
   const customerId = new URL(req.url).searchParams.get("customerId") ?? undefined;
-  const where = {
+  const baseWhere = {
     ...(customerId ? { customerId } : {}),
-    ...(q ? { code: { contains: q, mode: "insensitive" as const } } : {}),
   };
+  let where: Record<string, unknown> = baseWhere;
+  if (q && q.trim()) {
+    const normalizedQ = normalizeVietnameseSearch(q);
+    if (normalizedQ) {
+      const candidates = await prisma.contract.findMany({
+        where: baseWhere,
+        select: {
+          id: true,
+          code: true,
+          customer: { select: { name: true, code: true } },
+        },
+      });
+      const matchedIds = candidates
+        .filter((ct) =>
+          [ct.code, ct.customer?.name, ct.customer?.code].some((f) =>
+            normalizeVietnameseSearch(f).includes(normalizedQ)
+          )
+        )
+        .map((ct) => ct.id);
+      where = { ...baseWhere, id: { in: matchedIds } };
+    }
+  }
   const [items, total] = await Promise.all([
     prisma.contract.findMany({
       where,

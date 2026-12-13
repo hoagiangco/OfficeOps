@@ -6,7 +6,7 @@ import { ALL_PERMISSION_KEYS, PERMISSION_MODULES } from "./rbacMetadata";
 export type PermissionsMap = Record<string, boolean>;
 
 const CACHE_TTL_MS = 60 * 1000; // 60 giây
-const userCache = new Map<string, { perms: PermissionsMap; timestamp: number }>();
+const userCache = new Map<string, { role: Role; perms: PermissionsMap; timestamp: number }>();
 
 /**
  * Xóa cache phân quyền của 1 user hoặc toàn bộ.
@@ -86,14 +86,8 @@ export async function getUserPermissions(userId: string): Promise<{
   const now = Date.now();
   const cached = userCache.get(userId);
   if (cached && now - cached.timestamp < CACHE_TTL_MS) {
-    // Để trả về role chính xác kèm theo
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: { role: true },
-    });
-    const role = user?.role || "FIELD_TECH";
     return {
-      role,
+      role: cached.role,
       permissions: cached.perms,
       isCustomized: true,
     };
@@ -122,7 +116,7 @@ export async function getUserPermissions(userId: string): Promise<{
     const fullPerms: PermissionsMap = {};
     for (const k of ALL_PERMISSION_KEYS) fullPerms[k] = true;
     for (const legacyKey of Object.keys(LEGACY_ALIASES)) fullPerms[legacyKey] = true;
-    userCache.set(userId, { perms: fullPerms, timestamp: now });
+    userCache.set(userId, { role: user.role, perms: fullPerms, timestamp: now });
     return {
       role: user.role,
       permissions: fullPerms,
@@ -141,7 +135,7 @@ export async function getUserPermissions(userId: string): Promise<{
     }
 
     const finalPerms = expandLegacyAliases(perms);
-    userCache.set(userId, { perms: finalPerms, timestamp: now });
+    userCache.set(userId, { role: user.role, perms: finalPerms, timestamp: now });
     return {
       role: user.role,
       permissions: finalPerms,
@@ -166,7 +160,7 @@ export async function getUserPermissions(userId: string): Promise<{
   }
 
   const finalPerms = expandLegacyAliases(defaultPerms);
-  userCache.set(userId, { perms: finalPerms, timestamp: now });
+  userCache.set(userId, { role: user.role, perms: finalPerms, timestamp: now });
   return {
     role: user.role,
     permissions: finalPerms,

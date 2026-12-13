@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { performClientLogout } from "@/lib/clientAuth";
 
 export default function LogoutButton() {
   const router = useRouter();
@@ -8,7 +9,7 @@ export default function LogoutButton() {
     <button
       className="rounded bg-gray-800 px-3 py-1 text-white"
       onClick={async () => {
-        await fetch("/api/auth/logout", { method: "POST" });
+        await performClientLogout();
         router.replace("/login");
         router.refresh();
       }}

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { getSession, requirePermission } from "@/lib/auth";
 import { checkUserPermission } from "@/lib/rbacService";
-import { pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
+import { normalizeVietnameseSearch, pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
 
 const partSchema = z.object({
   partCode: z.string().trim().min(1, "Mã vật tư không được trống"),
@@ -33,7 +33,7 @@ export const GET = withErrors(async (req: Request) => {
   const model = sp.get("model"); // Lọc theo model máy tương thích
   const lowStockOnly = sp.get("lowStock") === "true";
 
-  const where: any = {
+  const baseWhere: any = {
     ...(categoryId
       ? { categoryId }
       : category
@@ -52,18 +52,33 @@ export const GET = withErrors(async (req: Request) => {
           },
         }
       : {}),
-    ...(q
-      ? {
-          OR: [
-            { partCode: { contains: q, mode: "insensitive" as const } },
-            { name: { contains: q, mode: "insensitive" as const } },
-            { barcode: { contains: q, mode: "insensitive" as const } },
-            { category: { contains: q, mode: "insensitive" as const } },
-            { partCategory: { name: { contains: q, mode: "insensitive" as const } } },
-          ],
-        }
-      : {}),
   };
+
+  let where: any = baseWhere;
+  if (q && q.trim()) {
+    const normalizedQ = normalizeVietnameseSearch(q);
+    if (normalizedQ) {
+      const candidates = await prisma.part.findMany({
+        where: baseWhere,
+        select: {
+          id: true,
+          partCode: true,
+          name: true,
+          barcode: true,
+          category: true,
+          partCategory: { select: { name: true } },
+        },
+      });
+      const matchedIds = candidates
+        .filter((p) =>
+          [p.partCode, p.name, p.barcode, p.category, p.partCategory?.name].some((f) =>
+            normalizeVietnameseSearch(f).includes(normalizedQ)
+          )
+        )
+        .map((p) => p.id);
+      where = { AND: [baseWhere, { id: { in: matchedIds } }] };
+    }
+  }
 
   const [parts, total] = await Promise.all([
     prisma.part.findMany({

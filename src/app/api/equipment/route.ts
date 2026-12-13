@@ -7,7 +7,7 @@ import { checkUserPermission } from "@/lib/rbacService";
 import { maskCustomerPhones } from "@/lib/maskUtils";
 import { getCategoryDescendantIds, validateContractOwner } from "@/lib/equipment";
 import { resolveLocationIds } from "@/lib/location";
-import { pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
+import { normalizeVietnameseSearch, pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
 
 const equipmentSchema = z.object({
   code: z.string().trim().optional().nullable(),
@@ -118,26 +118,53 @@ export const GET = withErrors(async (req: Request) => {
     andConditions.push({ qrCode: qr });
   }
 
-  if (q) {
-    andConditions.push({
-      OR: [
-        { qrCode: { contains: q, mode: "insensitive" as const } },
-        { serialNumber: { contains: q, mode: "insensitive" as const } },
-        { code: { contains: q, mode: "insensitive" as const } },
-        { model: { contains: q, mode: "insensitive" as const } },
-        { brand: { contains: q, mode: "insensitive" as const } },
-        { type: { contains: q, mode: "insensitive" as const } },
-        { group: { contains: q, mode: "insensitive" as const } },
-        { locationNote: { contains: q, mode: "insensitive" as const } },
-        { customer: { name: { contains: q, mode: "insensitive" as const } } },
-        { customer: { code: { contains: q, mode: "insensitive" as const } } },
-        { customer: { address: { contains: q, mode: "insensitive" as const } } },
-        { warehouse: { name: { contains: q, mode: "insensitive" as const } } },
-        { branch: { name: { contains: q, mode: "insensitive" as const } } },
-        { building: { name: { contains: q, mode: "insensitive" as const } } },
-        { department: { name: { contains: q, mode: "insensitive" as const } } },
-      ],
-    });
+  // Tìm kiếm tiếng Việt chuẩn hóa: không phân biệt hoa/thường, có dấu/không dấu, NFC/NFD/Windows-1258
+  if (q && q.trim()) {
+    const normalizedQ = normalizeVietnameseSearch(q);
+    if (normalizedQ) {
+      const candidates = await prisma.equipment.findMany({
+        where: andConditions.length > 0 ? { AND: andConditions } : {},
+        select: {
+          id: true,
+          qrCode: true,
+          serialNumber: true,
+          code: true,
+          model: true,
+          brand: true,
+          type: true,
+          group: true,
+          locationNote: true,
+          customer: { select: { name: true, code: true, address: true } },
+          warehouse: { select: { name: true } },
+          branch: { select: { name: true } },
+          building: { select: { name: true } },
+          department: { select: { name: true } },
+        },
+      });
+      const matchedIds = candidates
+        .filter((eq) => {
+          const fields = [
+            eq.qrCode,
+            eq.serialNumber,
+            eq.code,
+            eq.model,
+            eq.brand,
+            eq.type,
+            eq.group,
+            eq.locationNote,
+            eq.customer?.name,
+            eq.customer?.code,
+            eq.customer?.address,
+            eq.warehouse?.name,
+            eq.branch?.name,
+            eq.building?.name,
+            eq.department?.name,
+          ];
+          return fields.some((f) => normalizeVietnameseSearch(f).includes(normalizedQ));
+        })
+        .map((eq) => eq.id);
+      andConditions.push({ id: { in: matchedIds } });
+    }
   }
 
   const where = andConditions.length > 0 ? { AND: andConditions } : {};

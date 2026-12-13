@@ -2,10 +2,19 @@ import { NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
-import { encrypt, cookieOptions, SESSION_COOKIE } from "@/lib/session";
+import {
+  buildSessionCookieOptions,
+  createSessionToken,
+  SESSION_COOKIE,
+} from "@/lib/session";
+import { invalidateUserAuthCache } from "@/lib/auth";
 import type { Role } from "@/lib/rbac";
 
-const schema = z.object({ email: z.string().email(), password: z.string().min(1) });
+const schema = z.object({
+  email: z.string().email(),
+  password: z.string().min(1),
+  rememberMe: z.boolean().optional().default(true),
+});
 
 const WINDOW_MS = 15 * 60 * 1000; // 15 phút
 const LOCKOUT_MS = 15 * 60 * 1000; // 15 phút
@@ -14,9 +23,12 @@ const MAX_FAILED_ATTEMPTS = 5;
 export async function POST(request: Request) {
   const parsed = schema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) {
-    return NextResponse.json({ error: "Dữ liệu không hợp lệ" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Dữ liệu không hợp lệ" },
+      { status: 400, headers: { "Cache-Control": "no-store" } },
+    );
   }
-  const { email, password } = parsed.data;
+  const { email, password, rememberMe } = parsed.data;
   const normalizedEmail = email.toLowerCase().trim();
 
   const ip =
@@ -31,7 +43,7 @@ export async function POST(request: Request) {
   });
 
   const sinceDate = new Date(
-    Math.max(Date.now() - WINDOW_MS, lastSuccess?.createdAt?.getTime() || 0)
+    Math.max(Date.now() - WINDOW_MS, lastSuccess?.createdAt?.getTime() || 0),
   );
 
   // 2. Đếm số lần đăng nhập sai liên tiếp
@@ -58,8 +70,11 @@ export async function POST(request: Request) {
         },
         {
           status: 429,
-          headers: { "Retry-After": remainingSec.toString() },
-        }
+          headers: {
+            "Retry-After": remainingSec.toString(),
+            "Cache-Control": "no-store",
+          },
+        },
       );
     }
   }
@@ -87,11 +102,11 @@ export async function POST(request: Request) {
         error: "Email hoặc mật khẩu không đúng",
         attemptsRemaining: remainingAttempts > 0 ? remainingAttempts : 0,
       },
-      { status: 401 }
+      { status: 401, headers: { "Cache-Control": "no-store" } },
     );
   }
 
-  // 4. Đăng nhập thành công -> ghi nhận attempt thành công & xóa các attempt thất bại cũ
+  // 4. Đăng nhập thành công -> ghi nhận attempt thành công & phát hành token chuẩn (30 ngày nếu ghi nhớ)
   await prisma.loginAttempt.create({
     data: {
       email: normalizedEmail,
@@ -100,12 +115,51 @@ export async function POST(request: Request) {
     },
   });
 
-  const token = await encrypt({ userId: user.id, role: user.role as Role, name: user.name });
-  await prisma.auditLog.create({
-    data: { userId: user.id, action: "LOGIN", entity: "User", entityId: user.id },
+  const { token, payload, session } = await createSessionToken({
+    userId: user.id,
+    role: user.role as Role,
+    name: user.name,
+    passwordHash: user.password,
+    rememberMe,
   });
 
-  const res = NextResponse.json({ id: user.id, name: user.name, role: user.role });
-  res.cookies.set(SESSION_COOKIE, token, cookieOptions);
+  invalidateUserAuthCache(user.id);
+
+  await prisma.auditLog.create({
+    data: {
+      userId: user.id,
+      action: "LOGIN",
+      entity: "User",
+      entityId: user.id,
+      meta: {
+        ip,
+        rememberMe,
+        jti: payload.jti,
+        expiresAt: session.expiresAt,
+      },
+    },
+  });
+
+  const res = NextResponse.json(
+    {
+      id: user.id,
+      userId: user.id,
+      name: user.name,
+      role: user.role,
+      session,
+    },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+
+  res.cookies.set(
+    SESSION_COOKIE,
+    token,
+    buildSessionCookieOptions({
+      rememberMe,
+      expiresAt: new Date(session.expiresAt),
+      request,
+    }),
+  );
+
   return res;
 }

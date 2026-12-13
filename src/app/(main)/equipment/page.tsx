@@ -17,6 +17,7 @@ import {
 } from "@/lib/labels";
 import { exportToCsv } from "@/lib/csv";
 import { formatLocationPath, resolveLocationConfig } from "@/lib/location";
+import { includesVietnamese } from "@/lib/vietnamese";
 
 interface CategoryNode {
   id: string;
@@ -1590,14 +1591,14 @@ export default function EquipmentPage() {
   const hasMatchingDescendant = (children: CategoryNode[], term: string): boolean => {
     return children.some(
       (c) =>
-        c.name.toLowerCase().includes(term) ||
+        includesVietnamese(c.name, term) ||
         (c.children && c.children.length > 0 && hasMatchingDescendant(c.children, term))
     );
   };
 
   // Render recursive category tree inside Modal
   const renderCategoryTreeNodes = (nodes: CategoryNode[]) => {
-    const searchTerm = catSearch.trim().toLowerCase();
+    const searchTerm = catSearch.trim();
 
     return (
       <div className="d-flex flex-column gap-1">
@@ -1607,7 +1608,7 @@ export default function EquipmentPage() {
           const isSelectedParent = !editingCat && catForm.parentId === node.id;
 
           // Tìm kiếm lọc danh mục
-          const isSelfMatch = !searchTerm || node.name.toLowerCase().includes(searchTerm);
+          const isSelfMatch = !searchTerm || includesVietnamese(node.name, searchTerm);
           const hasChildMatch =
             !searchTerm || (hasChildren && hasMatchingDescendant(node.children!, searchTerm));
 

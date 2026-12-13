@@ -5,6 +5,7 @@ import "./hoagiang.css";
 import "./globals.css";
 import ToastProvider from "@/components/ToastProvider";
 import { ServiceWorkerRegister } from "@/components/pwa/ServiceWorkerRegister";
+import { AuthSessionGuard } from "@/components/AuthSessionGuard";
 
 export const metadata: Metadata = {
   title: "OfficeOps – Quản lý Máy văn phòng & Dịch vụ Kỹ thuật",
@@ -38,6 +39,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="vi" className="h-full">
       <body className="min-h-full font-sans antialiased">
         <ServiceWorkerRegister />
+        <AuthSessionGuard />
         {children}
         <ToastProvider />
       </body>

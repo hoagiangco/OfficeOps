@@ -15,6 +15,7 @@ import EquipmentEditModal, { EditableEquipmentTarget } from "@/components/Equipm
 import ChangeEquipmentLocationModal from "@/components/ChangeEquipmentLocationModal";
 import LocationPickerModal from "@/components/LocationPickerModal";
 import { formatLocationPath, resolveLocationConfig, getDirectionsUrl, parseCoordinates } from "@/lib/location";
+import { includesVietnamese } from "@/lib/vietnamese";
 import type { CustomerGroupItem } from "@/lib/customerGroupRepo";
 
 interface DepartmentNode {
@@ -366,13 +367,12 @@ export default function CustomersPage() {
         return false;
       }
       if (assignSearch.trim()) {
-        const q = assignSearch.trim().toLowerCase();
-        const matchSerial = eq.serialNumber?.toLowerCase().includes(q);
-        const matchModel = eq.model?.toLowerCase().includes(q);
-        const matchBrand = eq.brand?.toLowerCase().includes(q);
-        const matchCode = eq.code?.toLowerCase().includes(q);
-        const matchType = eq.type?.toLowerCase().includes(q);
-        const matchCategory = eq.category?.name?.toLowerCase().includes(q);
+        const matchSerial = includesVietnamese(eq.serialNumber, assignSearch);
+        const matchModel = includesVietnamese(eq.model, assignSearch);
+        const matchBrand = includesVietnamese(eq.brand, assignSearch);
+        const matchCode = includesVietnamese(eq.code, assignSearch);
+        const matchType = includesVietnamese(eq.type, assignSearch);
+        const matchCategory = includesVietnamese(eq.category?.name, assignSearch);
         if (!matchSerial && !matchModel && !matchBrand && !matchCode && !matchType && !matchCategory) {
           return false;
         }
@@ -2311,10 +2311,15 @@ export default function CustomersPage() {
             <div className="d-flex align-items-center gap-2">
               <span className="fw-bold">{detailCustomer.name}</span>
               {detailCustomer.code && (
-                <div className="d-inline-flex align-items-center font-monospace small text-primary ms-1">
-                  #{detailCustomer.code}
+                <span
+                  className="badge bg-white text-primary font-monospace d-inline-flex align-items-center gap-1.5 px-2 py-1 shadow-xs"
+                  style={{ fontSize: "12px" }}
+                >
+                  <span>#{detailCustomer.code}</span>
                   <button
-                    className="btn btn-sm btn-link p-0 text-muted ms-1"
+                    type="button"
+                    className="btn btn-link p-0 text-primary d-inline-flex align-items-center text-decoration-none"
+                    style={{ fontSize: "11px", lineHeight: 1 }}
                     title="Sao chép mã khách hàng"
                     onClick={() => {
                       navigator.clipboard.writeText(detailCustomer.code || "");
@@ -2323,7 +2328,7 @@ export default function CustomersPage() {
                   >
                     <i className="fas fa-copy"></i>
                   </button>
-                </div>
+                </span>
               )}
               <span
                 className={`badge ms-2 ${

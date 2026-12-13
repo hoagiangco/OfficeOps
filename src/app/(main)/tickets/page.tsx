@@ -137,6 +137,17 @@ interface CurrentUser {
   permissions?: Record<string, boolean>;
 }
 
+interface TicketPageCacheEntry {
+  items: TicketItem[];
+  total: number;
+  page: number;
+  hasMore: boolean;
+  timestamp: number;
+}
+
+const TICKET_FILTER_CACHE_TTL_MS = 15000;
+const TICKET_FILTER_CACHE_MAX_ENTRIES = 30;
+
 export default function TicketsPage() {
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [tickets, setTickets] = useState<TicketItem[]>([]);
@@ -144,6 +155,7 @@ export default function TicketsPage() {
   const [parts, setParts] = useState<PartOption[]>([]);
   const partsLoadedRef = useRef(false);
   const [loading, setLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [page, setPage] = useState(1);
   const [totalTickets, setTotalTickets] = useState(0);
@@ -158,6 +170,10 @@ export default function TicketsPage() {
   const [viewMode, setViewMode] = useState<"table" | "card">("table");
   const tableScrollRef = useRef<HTMLDivElement>(null);
   const fetchSeqRef = useRef(0);
+  const filterCacheRef = useRef<Map<string, TicketPageCacheEntry>>(new Map());
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const hasLoadedOnceRef = useRef(false);
+  const statsLoadedScopeRef = useRef<string | null>(null);
 
   // Filters
   const [q, setQ] = useState("");
@@ -243,19 +259,67 @@ export default function TicketsPage() {
 
   const PAGE_SIZE = 30;
 
+  const currentFilterKey = useMemo(
+    () =>
+      JSON.stringify({
+        s: statusFilter,
+        p: priorityFilter,
+        t: typeFilter,
+        a: assigneeFilter,
+        q: debouncedQ,
+      }),
+    [statusFilter, priorityFilter, typeFilter, assigneeFilter, debouncedQ]
+  );
+
+  const invalidateTicketCache = useCallback(() => {
+    filterCacheRef.current.clear();
+    statsLoadedScopeRef.current = null;
+  }, []);
+
   const fetchTicketsPage = useCallback(
-    async (targetPage: number, append: boolean) => {
+    async (targetPage: number, append: boolean, options?: { force?: boolean }) => {
       const seq = ++fetchSeqRef.current;
-      if (append) {
-        setLoadingMore(true);
+      let signal: AbortSignal | undefined;
+
+      if (!append) {
+        abortControllerRef.current?.abort();
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+        signal = controller.signal;
+
+        const cached = !options?.force ? filterCacheRef.current.get(currentFilterKey) : undefined;
+        if (cached) {
+          setTickets(cached.items);
+          setPage(cached.page);
+          setTotalTickets(cached.total);
+          setHasMore(cached.hasMore);
+          setLoading(false);
+          if (
+            Date.now() - cached.timestamp < TICKET_FILTER_CACHE_TTL_MS &&
+            statsLoadedScopeRef.current === assigneeFilter
+          ) {
+            setIsRefreshing(false);
+            return;
+          }
+          setIsRefreshing(true);
+        } else if (!hasLoadedOnceRef.current) {
+          setLoading(true);
+        } else {
+          setIsRefreshing(true);
+        }
       } else {
-        setLoading(true);
+        setLoadingMore(true);
       }
+
+      const needStats =
+        !append && (Boolean(options?.force) || statsLoadedScopeRef.current !== assigneeFilter);
+
       try {
         const sp = new URLSearchParams();
         sp.set("paginated", "1");
         sp.set("page", String(targetPage));
         sp.set("pageSize", String(PAGE_SIZE));
+        if (!needStats) sp.set("includeStats", "0");
         if (statusFilter) {
           sp.set("status", statusFilter === "IN_PROGRESS" ? "IN_PROGRESS_GROUP" : statusFilter);
         }
@@ -264,13 +328,32 @@ export default function TicketsPage() {
         if (assigneeFilter) sp.set("assigneeId", assigneeFilter);
         if (debouncedQ) sp.set("q", debouncedQ);
 
-        const tkRes = await fetch(`/api/tickets?${sp.toString()}`);
+        const tkRes = await fetch(`/api/tickets?${sp.toString()}`, signal ? { signal } : undefined);
         if (seq !== fetchSeqRef.current) return;
         if (!tkRes.ok) throw new Error("Lỗi tải danh sách phiếu kỹ thuật");
         const d = await tkRes.json();
+        if (seq !== fetchSeqRef.current) return;
         const incoming: TicketItem[] = Array.isArray(d) ? d : d.items || [];
+        const nextTotal = typeof d.total === "number" ? d.total : incoming.length;
+        const nextHasMore = Boolean(d.hasMore);
 
         if (append) {
+          const existingEntry = filterCacheRef.current.get(currentFilterKey);
+          const mergedMap = new Map<string, TicketItem>();
+          if (existingEntry) {
+            for (const item of existingEntry.items) mergedMap.set(item.id, item);
+          }
+          for (const item of incoming) mergedMap.set(item.id, item);
+          if (existingEntry) {
+            filterCacheRef.current.set(currentFilterKey, {
+              items: Array.from(mergedMap.values()),
+              total: nextTotal,
+              page: targetPage,
+              hasMore: nextHasMore,
+              timestamp: Date.now(),
+            });
+          }
+
           setTickets((prev) => {
             const merged = new Map<string, TicketItem>();
             for (const item of prev) merged.set(item.id, item);
@@ -278,13 +361,31 @@ export default function TicketsPage() {
             return Array.from(merged.values());
           });
         } else {
+          if (
+            !filterCacheRef.current.has(currentFilterKey) &&
+            filterCacheRef.current.size >= TICKET_FILTER_CACHE_MAX_ENTRIES
+          ) {
+            const firstKey = filterCacheRef.current.keys().next().value;
+            if (firstKey !== undefined) {
+              filterCacheRef.current.delete(firstKey);
+            }
+          }
+          filterCacheRef.current.set(currentFilterKey, {
+            items: incoming,
+            total: nextTotal,
+            page: targetPage,
+            hasMore: nextHasMore,
+            timestamp: Date.now(),
+          });
           setTickets(incoming);
         }
 
+        hasLoadedOnceRef.current = true;
         setPage(targetPage);
-        setTotalTickets(typeof d.total === "number" ? d.total : incoming.length);
-        setHasMore(Boolean(d.hasMore));
+        setTotalTickets(nextTotal);
+        setHasMore(nextHasMore);
         if (d.stats) {
+          statsLoadedScopeRef.current = assigneeFilter;
           setServerStats({
             total: d.stats.total ?? 0,
             pending: d.stats.pending ?? 0,
@@ -293,34 +394,38 @@ export default function TicketsPage() {
             completed: d.stats.completed ?? 0,
           });
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (err instanceof Error && err.name === "AbortError") return;
         if (seq === fetchSeqRef.current) {
           toast.error("Lỗi tải danh sách phiếu kỹ thuật");
         }
       } finally {
         if (seq === fetchSeqRef.current) {
           setLoading(false);
+          setIsRefreshing(false);
           setLoadingMore(false);
         }
       }
     },
-    [statusFilter, priorityFilter, typeFilter, assigneeFilter, debouncedQ]
+    [currentFilterKey, statusFilter, priorityFilter, typeFilter, assigneeFilter, debouncedQ]
   );
 
   const fetchAll = useCallback(async () => {
-    await fetchTicketsPage(1, false);
-  }, [fetchTicketsPage]);
+    invalidateTicketCache();
+    await fetchTicketsPage(1, false, { force: true });
+  }, [invalidateTicketCache, fetchTicketsPage]);
 
   const handleLoadMore = useCallback(() => {
-    if (loading || loadingMore || !hasMore) return;
+    if (loading || isRefreshing || loadingMore || !hasMore) return;
     fetchTicketsPage(page + 1, true);
-  }, [loading, loadingMore, hasMore, page, fetchTicketsPage]);
+  }, [loading, isRefreshing, loadingMore, hasMore, page, fetchTicketsPage]);
 
   // Tải metadata 1 lần lúc mới vào trang (chỉ gọi các API nhẹ thực sự cần thiết)
   useEffect(() => {
     Promise.all([
       fetch("/api/auth/me"),
-      fetch("/api/dispatch/technicians"),
+      fetch("/api/dispatch/technicians?minimal=1"),
       fetch("/api/tickets/work-types"),
     ])
       .then(async ([meRes, techRes, wtRes]) => {
@@ -430,41 +535,8 @@ export default function TicketsPage() {
     setEditingTicket(t);
   };
 
-  const filteredTickets = useMemo(() => {
-    return tickets.filter((t) => {
-      if (statusFilter) {
-        if (statusFilter === "IN_PROGRESS") {
-          if (!["ASSIGNED", "IN_PROGRESS"].includes(t.status)) return false;
-        } else if (t.status !== statusFilter) {
-          return false;
-        }
-      }
-      if (priorityFilter && t.priority !== priorityFilter) return false;
-      if (typeFilter && t.type !== typeFilter) return false;
-      if (assigneeFilter === "UNASSIGNED" && t.assigneeId !== null) return false;
-      if (assigneeFilter && assigneeFilter !== "UNASSIGNED" && t.assigneeId !== assigneeFilter)
-        return false;
-      if (q.trim()) {
-        const kw = q.trim().toLowerCase();
-        const matchEquipList = Array.isArray(t.equipmentList)
-          ? t.equipmentList.some(
-              (eq) =>
-                (eq.serialNumber ? eq.serialNumber.toLowerCase().includes(kw) : false) ||
-                (eq.model ? eq.model.toLowerCase().includes(kw) : false)
-            )
-          : false;
-        const match =
-          t.code.toLowerCase().includes(kw) ||
-          t.description.toLowerCase().includes(kw) ||
-          t.customer.name.toLowerCase().includes(kw) ||
-          (t.equipment?.serialNumber ? t.equipment.serialNumber.toLowerCase().includes(kw) : false) ||
-          (t.equipment?.model ? t.equipment.model.toLowerCase().includes(kw) : false) ||
-          matchEquipList;
-        if (!match) return false;
-      }
-      return true;
-    });
-  }, [tickets, statusFilter, priorityFilter, typeFilter, assigneeFilter, q]);
+  // Server đã lọc chính xác theo bộ lọc và từ khóa tìm kiếm (kèm SWR cache ở client)
+  const filteredTickets = tickets;
 
   const toggleStatusFilter = (targetStatus: string) => {
     if (targetStatus === "ALL") {
@@ -1268,7 +1340,29 @@ export default function TicketsPage() {
       {/* Main Content */}
       {loading ? (
         <Loading text="Đang tải danh sách phiếu kỹ thuật..." />
-      ) : viewMode === "table" ? (
+      ) : (
+        <div className="position-relative">
+          {isRefreshing && (
+            <div
+              className="position-absolute top-0 end-0 m-2 px-2.5 py-1 bg-white border rounded shadow-sm d-inline-flex align-items-center gap-1.5 small text-primary fw-medium"
+              style={{ zIndex: 20, fontSize: "11.5px" }}
+            >
+              <span
+                className="spinner-border spinner-border-sm"
+                role="status"
+                style={{ width: "0.85rem", height: "0.85rem" }}
+              ></span>
+              <span>Đang tải...</span>
+            </div>
+          )}
+          <div
+            style={{
+              opacity: isRefreshing ? 0.55 : 1,
+              transition: "opacity 0.15s ease",
+              pointerEvents: isRefreshing ? "none" : "auto",
+            }}
+          >
+            {viewMode === "table" ? (
         <div
           ref={tableScrollRef}
           className="table-responsive bg-white rounded shadow-sm border"
@@ -1741,6 +1835,9 @@ export default function TicketsPage() {
             itemLabel="phiếu kỹ thuật"
           />
         </>
+      )}
+          </div>
+        </div>
       )}
 
       {/* Modal 1: Tiếp nhận & Tạo / Chỉnh sửa Ticket */}

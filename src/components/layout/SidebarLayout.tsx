@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import type { Role } from "@/lib/rbac";
 import { ROLE_LABELS } from "@/lib/rbac";
 import { ChangePasswordModal } from "@/components/ChangePasswordModal";
+import { performClientLogout } from "@/lib/clientAuth";
 
 interface SidebarProps {
   user: {
@@ -109,8 +110,9 @@ export function SidebarLayout({
   };
 
   const handleLogout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
+    await performClientLogout();
+    router.replace("/login");
+    router.refresh();
   };
 
   // Cấu trúc phân nhóm chuẩn HoaGiangManager kèm điều kiện phân quyền

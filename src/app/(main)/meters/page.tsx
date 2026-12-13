@@ -6,6 +6,7 @@ import { ModalShell } from "@/components/ModalShell";
 import { Loading } from "@/components/Loading";
 import { METER_SOURCE_LABELS } from "@/lib/labels";
 import { exportToCsv } from "@/lib/csv";
+import { includesVietnamese } from "@/lib/vietnamese";
 import { MeterOcrModal } from "@/components/ocr/MeterOcrModal";
 import SearchableSelect, { SelectOption } from "@/components/ui/SearchableSelect";
 
@@ -236,13 +237,12 @@ export default function MeterManagementPage() {
 
       // Search keyword
       if (!q.trim()) return true;
-      const kw = q.trim().toLowerCase();
       return (
-        (item.equipment.serialNumber ? item.equipment.serialNumber.toLowerCase().includes(kw) : false) ||
-        item.equipment.model.toLowerCase().includes(kw) ||
-        (item.equipment.customer?.name || "").toLowerCase().includes(kw) ||
-        (item.recordedBy?.name || "").toLowerCase().includes(kw) ||
-        (item.adjustmentReason || "").toLowerCase().includes(kw)
+        includesVietnamese(item.equipment.serialNumber, q) ||
+        includesVietnamese(item.equipment.model, q) ||
+        includesVietnamese(item.equipment.customer?.name, q) ||
+        includesVietnamese(item.recordedBy?.name, q) ||
+        includesVietnamese(item.adjustmentReason, q)
       );
     });
   }, [logs, statusTab, sourceFilter, q]);

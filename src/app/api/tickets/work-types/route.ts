@@ -121,7 +121,7 @@ export const PATCH = withErrors(async (req: Request) => {
 
   // Nếu là loại công việc tùy chỉnh và đổi tên, đồng bộ lại map của các phiếu đã gán loại công việc này
   if (!isSys && oldItem.code !== updatedItem.code) {
-    const customMap = await getTicketCustomTypesMap();
+    const customMap = { ...(await getTicketCustomTypesMap()) };
     let changed = false;
     for (const [ticketId, tType] of Object.entries(customMap)) {
       if (tType === oldItem.code) {

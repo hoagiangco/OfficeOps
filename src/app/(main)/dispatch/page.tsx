@@ -161,11 +161,12 @@ export default function DispatchPage() {
     setLoading(true);
     try {
       const [tkRes, techRes] = await Promise.all([
-        fetch("/api/tickets"),
+        fetch("/api/tickets?paginated=1&status=ACTIVE_ALL&pageSize=200&includeStats=0"),
         fetch("/api/dispatch/technicians"),
       ]);
       if (tkRes.ok) {
-        const all: DispatchTicket[] = await tkRes.json();
+        const payload = await tkRes.json();
+        const all: DispatchTicket[] = Array.isArray(payload) ? payload : payload.items || [];
         const active = all.filter((t) => !["COMPLETED", "CANCELLED"].includes(t.status));
         setTickets(active);
         if (!selectedTicketId && active.length > 0) {

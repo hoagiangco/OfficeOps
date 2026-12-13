@@ -426,6 +426,12 @@ model Ticket {
   @@index([status])
   @@index([assigneeId])
   @@index([equipmentId])
+  @@index([createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@index([priority, createdAt(sort: Desc)])
+  @@index([type, createdAt(sort: Desc)])
+  @@index([assigneeId, status, createdAt(sort: Desc)])
+  @@index([customerId, createdAt(sort: Desc)])
 }
 
 model TicketAttachment {
@@ -435,6 +441,8 @@ model TicketAttachment {
   url       String
   kind      String // PHOTO, REPORT, COUNTER_PHOTO
   createdAt DateTime @default(now())
+
+  @@index([ticketId])
 }
 
 model TicketLog {
@@ -447,6 +455,8 @@ model TicketLog {
   toStatus   TicketStatus
   note       String?
   createdAt  DateTime      @default(now())
+
+  @@index([ticketId, createdAt(sort: Desc)])
 }
 
 // ============ METER & BILLING ============
@@ -588,6 +598,9 @@ model StockIssue {
   approvedAt   DateTime?
 
   items StockIssueItem[]
+
+  @@index([ticketId])
+  @@index([status])
 }
 
 model StockIssueItem {
@@ -622,6 +635,9 @@ model PartReplacement {
   quantity        Int       @default(1)
   replacedAt      DateTime  @default(now())
   oldPartReturned Boolean   @default(false)
+
+  @@index([ticketId])
+  @@index([equipmentId])
 }
 
 // ============ SYSTEM ============

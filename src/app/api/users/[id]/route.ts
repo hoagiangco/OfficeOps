@@ -3,7 +3,12 @@ import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { Role } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
-import { requirePermission } from "@/lib/auth";
+import {
+  invalidateUserAuthCache,
+  requirePermission,
+  revokeUserSessions,
+} from "@/lib/auth";
+import { invalidateUserPermissionCache } from "@/lib/rbacService";
 import { parseBody, withErrors } from "@/lib/http";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -18,6 +23,7 @@ const userPatchSchema = z
     region: z.string().trim().nullable(),
     skills: z.array(z.string().trim()),
     isActive: z.boolean(),
+    resetSessions: z.boolean(),
   })
   .partial();
 
@@ -81,7 +87,7 @@ export const PATCH = withErrors(async (req: Request, { params }: Ctx) => {
     return NextResponse.json({ error: "Không thể tự khóa tài khoản của chính mình" }, { status: 400 });
   }
 
-  const { password, email, ...rest } = r.data;
+  const { password, email, resetSessions, ...rest } = r.data;
   const dataToUpdate: Record<string, unknown> = { ...rest };
   if (email) dataToUpdate.email = email.toLowerCase();
   if (password) dataToUpdate.password = await bcrypt.hash(password, 10);
@@ -100,6 +106,13 @@ export const PATCH = withErrors(async (req: Request, { params }: Ctx) => {
       skills: true,
     },
   });
+
+  if (resetSessions || password || r.data.isActive === false) {
+    await revokeUserSessions(id);
+  } else {
+    invalidateUserAuthCache(id);
+  }
+  invalidateUserPermissionCache(id);
 
   await prisma.auditLog.create({
     data: {
@@ -140,6 +153,8 @@ export const DELETE = withErrors(async (_req: Request, { params }: Ctx) => {
   }
 
   await prisma.user.delete({ where: { id } });
+  invalidateUserAuthCache(id);
+  invalidateUserPermissionCache(id);
   await prisma.auditLog.create({
     data: { userId: s.userId, action: "USER_DELETE", entity: "User", entityId: id },
   });

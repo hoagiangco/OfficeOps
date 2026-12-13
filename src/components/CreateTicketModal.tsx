@@ -388,6 +388,7 @@ export function CreateTicketModal({
     Promise.resolve().then(() => {
       if (!isMounted) return;
       setLoadingInitial(true);
+      setTargetEquipmentStatus("KEEP");
       if (editingTicket) {
         const defaultEditType = editingTicket.type || "REPAIR";
         setType(defaultEditType);
@@ -432,7 +433,6 @@ export function CreateTicketModal({
         setSelectedEquipmentIds([]);
         setEquipmentTasksMap({});
         setIsAutoSyncDesc(true);
-        setTargetEquipmentStatus("KEEP");
         setTicketCategory("GENERAL");
         setTicketDate(getTodayStr());
         setType("REPAIR");
@@ -450,7 +450,7 @@ export function CreateTicketModal({
     Promise.all([
       fetch("/api/auth/me").then((r) => (r.ok ? r.json() : null)),
       fetch("/api/customers?page=1&pageSize=30").then((r) => (r.ok ? r.json() : null)),
-      fetch("/api/dispatch/technicians").then((r) => (r.ok ? r.json() : null)),
+      fetch("/api/dispatch/technicians?minimal=1").then((r) => (r.ok ? r.json() : null)),
       fetch("/api/tickets/work-types").then((r) => (r.ok ? r.json() : null)),
     ])
       .then(([me, custData, techData, wtData]) => {
@@ -774,6 +774,7 @@ export function CreateTicketModal({
       setSelectedEquipmentIds([]);
       setEquipmentTasksMap({});
       setIsAutoSyncDesc(true);
+      setTargetEquipmentStatus("KEEP");
       setTicketCategory("GENERAL");
       setTicketDate(getTodayStr());
       setDescription("");

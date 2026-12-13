@@ -4,7 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth";
 import { checkUserPermission } from "@/lib/rbacService";
 import { maskCustomerPhones } from "@/lib/maskUtils";
-import { pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
+import { normalizeVietnameseSearch, pagingSchema, parseBody, parseQuery, withErrors } from "@/lib/http";
 
 const customerSchema = z.object({
   code: z.string().trim().optional(),
@@ -128,21 +128,6 @@ export const GET = withErrors(async (req: Request) => {
 
   const andConditions: Record<string, unknown>[] = [];
 
-  if (q) {
-    const orFields: Record<string, unknown>[] = [
-      { name: { contains: q, mode: "insensitive" as const } },
-      { code: { contains: q, mode: "insensitive" as const } },
-      { taxCode: { contains: q } },
-      { address: { contains: q, mode: "insensitive" as const } },
-      { managerName: { contains: q, mode: "insensitive" as const } },
-      { contactName: { contains: q, mode: "insensitive" as const } },
-    ];
-    if (canViewPhone) {
-      orFields.push({ phone: { contains: q } });
-    }
-    andConditions.push({ OR: orFields });
-  }
-
   if (group && group !== "ALL") {
     andConditions.push({ group });
   }
@@ -159,6 +144,41 @@ export const GET = withErrors(async (req: Request) => {
 
   if (debtFilter === "HAS_DEBT") {
     andConditions.push({ invoices: { some: { status: { in: ["SENT", "OVERDUE"] } } } });
+  }
+
+  // Tìm kiếm tiếng Việt chuẩn hóa: không phân biệt hoa/thường, có dấu/không dấu, NFC/NFD/Windows-1258
+  if (q && q.trim()) {
+    const normalizedQ = normalizeVietnameseSearch(q);
+    if (normalizedQ) {
+      const candidates = await prisma.customer.findMany({
+        where: andConditions.length > 0 ? { AND: andConditions } : {},
+        select: {
+          id: true,
+          code: true,
+          name: true,
+          taxCode: true,
+          address: true,
+          managerName: true,
+          contactName: true,
+          phone: true,
+        },
+      });
+      const matchedIds = candidates
+        .filter((c) => {
+          const fields = [
+            c.name,
+            c.code,
+            c.taxCode,
+            c.address,
+            c.managerName,
+            c.contactName,
+            ...(canViewPhone ? [c.phone] : []),
+          ];
+          return fields.some((f) => normalizeVietnameseSearch(f).includes(normalizedQ));
+        })
+        .map((c) => c.id);
+      andConditions.push({ id: { in: matchedIds } });
+    }
   }
 
   const where = andConditions.length > 0 ? { AND: andConditions } : {};
